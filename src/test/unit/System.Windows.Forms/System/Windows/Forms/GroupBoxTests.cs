@@ -2765,6 +2765,44 @@ public class GroupBoxTests
         }
     }
 
+    [WinFormsFact]
+    public void GroupBox_OnPaint_AmbientForeColor_PaintsTextWithParentColor()
+    {
+        using Form parent = new()
+        {
+            BackColor = Color.Black,
+            ForeColor = Color.Red
+        };
+        using SubGroupBox control = new()
+        {
+            Parent = parent,
+            Size = new Size(200, 60),
+            Text = "Group text"
+        };
+        Assert.False(control.ShouldSerializeForeColor());
+
+        using Bitmap image = new(200, 60);
+        using Graphics graphics = Graphics.FromImage(image);
+        using PaintEventArgs eventArgs = new(graphics, new Rectangle(0, 0, 200, 60));
+        control.OnPaint(eventArgs);
+
+        bool foundRedText = false;
+        for (int y = 0; y < 16 && !foundRedText; y++)
+        {
+            for (int x = 8; x < 120; x++)
+            {
+                Color pixel = image.GetPixel(x, y);
+                if (pixel.R > 128 && pixel.G < 100 && pixel.B < 100)
+                {
+                    foundRedText = true;
+                    break;
+                }
+            }
+        }
+
+        Assert.True(foundRedText);
+    }
+
     [WinFormsTheory]
     [MemberData(nameof(OnPaint_TestData))]
     public void GroupBox_OnPaint_Invoke_CallsPaint(Size size, bool enabled, bool useCompatibleTextRendering, RightToLeft rightToLeft, Color foreColor, string text)
