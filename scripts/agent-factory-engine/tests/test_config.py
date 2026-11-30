@@ -27,6 +27,15 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(c.paused or c.halt)
         self.assertFalse(c.autonomy.may_merge)
         self.assertIsNone(c.forge.write_refusal())
+        self.assertEqual(c.forge.base, "main")
+        self.assertIsNone(c.forge.identity)
+
+    def test_forge_base_and_identity(self):
+        c = parse(forge={**MINIMAL["forge"], "base": "release/10.0", "identity": "Shyam-Gupta"})
+        self.assertEqual((c.forge.base, c.forge.identity), ("release/10.0", "Shyam-Gupta"))
+        for bad in ({"base": ""}, {"identity": 3}):
+            with self.subTest(bad=bad), self.assertRaises(cfg.ConfigError):
+                parse(forge={**MINIMAL["forge"], **bad})
 
     def test_unknown_keys_are_errors(self):
         cases = [

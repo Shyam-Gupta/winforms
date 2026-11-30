@@ -79,6 +79,8 @@ def write_refusal(url: str, allow: tuple[str, ...]) -> str | None:
 class ForgeConfig:
     url: str
     allow: tuple[str, ...] = DEFAULT_ALLOW
+    base: str = "main"
+    identity: str | None = None  # expected forge login; the engine refuses to act as anyone else
 
     def write_refusal(self) -> str | None:
         return write_refusal(self.url, self.allow)
@@ -158,8 +160,13 @@ def parse(data: dict[str, Any], source: str = "engine.toml") -> EngineConfig:
         raise ConfigError(f"{source}: schema must be {SCHEMA}, got {schema!r}")
 
     f = t.table("forge", required=True)
-    f.allow_keys("url", "allow")
-    forge = ForgeConfig(url=f.str("url", None), allow=f.str_list("allow", DEFAULT_ALLOW))
+    f.allow_keys("url", "allow", "base", "identity")
+    forge = ForgeConfig(
+        url=f.str("url", None),
+        allow=f.str_list("allow", DEFAULT_ALLOW),
+        base=f.str("base", "main"),
+        identity=f.str("identity", None, required=False),
+    )
 
     a = t.table("autonomy")
     a.allow_keys("level", "merge_strategy", "ready_label")
