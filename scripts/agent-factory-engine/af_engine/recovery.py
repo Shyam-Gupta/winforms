@@ -10,14 +10,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable
 
-from .state import Intent, Job, StateStore, Unreadable
+from .state import STAGES, Intent, Job, StateStore, Unreadable
 
 Outcome = str
 Reconcile = Callable[[Job, Intent], Outcome]
 OUTCOMES = ("done", "not-done", "unknown")
 RECOVERY_PREFIX = "recovery: "
 
-# Stage a job moves to once the forge confirms the intent's write happened.
+# Stage a job moves to once the forge confirms the intent's write happened. An intent's `next` arg, when it
+# names a stage, takes precedence: the loop records where the job goes after each write.
 ADVANCE: dict[str, str] = {
     "claim": "fix",
     "publish": "test",
@@ -25,7 +26,15 @@ ADVANCE: dict[str, str] = {
     "merge": "close",
     "close": "done",
     "release": "released",
+    "comment": "waiting",
 }
+
+
+def next_stage(intent: Intent) -> str | None:
+    nxt = intent.args.get("next")
+    if isinstance(nxt, str) and nxt in STAGES:
+        return nxt
+    return ADVANCE.get(intent.op)
 
 
 @dataclass
@@ -69,16 +78,16 @@ def recover(store: StateStore, reconcile: Reconcile) -> RecoveryReport:
             report.parked.append(job.id)
             continue
 
-        store.finish_intent(job, outcome)
         if outcome == "done":
-            nxt = ADVANCE.get(intent.op)
+            nxt = next_stage(intent)
+            store.finish_intent(job, outcome, stage=nxt)
             if nxt is None:
                 store.park(job, f"{RECOVERY_PREFIX}unknown op {intent.op!r} completed; needs a person", "human")
                 report.parked.append(job.id)
                 continue
-            store.set_stage(job, nxt)
             report.done.append(job.id)
         else:
+            store.finish_intent(job, outcome)
             report.not_done.append(job.id)
         if job.parked is not None and job.parked.kind == "auto" and job.parked.reason.startswith(RECOVERY_PREFIX):
             store.unpark(job, f"intent {intent.id} reconciled as {outcome}")

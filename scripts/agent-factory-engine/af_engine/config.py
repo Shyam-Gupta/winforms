@@ -6,6 +6,7 @@ lists (human-review paths, denied tools) can only be extended, never shortened.
 
 from __future__ import annotations
 
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,9 @@ DEFAULT_ALLOW = ("https://github.com/Shyam-Gupta/winforms",)
 LEVELS = ("observe", "propose", "merge-low-risk", "merge-within-policy")
 MERGE_STRATEGIES = ("direct", "propose-only")
 ROLES = ("author", "reviewer")
+CHECK_KEYS = ("id", "run", "timeout")
+CHECK_DEFAULT_TIMEOUT = 3600
+_CHECK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 # F4: always held for a person at every autonomy level. Config may add, never remove.
 BUILTIN_HUMAN_REVIEW_PATHS: tuple[str, ...] = (
@@ -81,6 +85,7 @@ class ForgeConfig:
     allow: tuple[str, ...] = DEFAULT_ALLOW
     base: str = "main"
     identity: str | None = None  # expected forge login; the engine refuses to act as anyone else
+    remote: str = "fork"  # local git remote the engine pushes job branches to; its URL must be `url`
 
     def write_refusal(self) -> str | None:
         return write_refusal(self.url, self.allow)
@@ -96,6 +101,7 @@ class AutonomyConfig:
     level: str = "observe"
     merge_strategy: str = "propose-only"
     ready_label: str = "factory-ready"
+    hold_label: str = "factory-hold"  # intake skips items with this label
 
     @property
     def may_merge(self) -> bool:
@@ -106,7 +112,9 @@ class AutonomyConfig:
 class LimitsConfig:
     max_jobs: int = 1
     repair_rounds: int = 2
-    step_minutes: int = 120
+    step_minutes: int = 120  # upper bound on any one session or check
+    retry_minutes: int = 10  # first backoff after a retryable failure; doubles per attempt
+    max_attempts: int = 5  # retryable failures in a row before a job is parked for a person
 
 
 @dataclass(frozen=True)
@@ -126,12 +134,22 @@ class GuardrailsConfig:
 
 
 @dataclass(frozen=True)
+class CheckDef:
+    """One `[[checks]]` entry: an argv run in the job worktree at the exact head."""
+
+    id: str
+    run: tuple[str, ...]
+    timeout: int = CHECK_DEFAULT_TIMEOUT
+
+
+@dataclass(frozen=True)
 class EngineConfig:
     forge: ForgeConfig
     autonomy: AutonomyConfig
     limits: LimitsConfig
     roles: dict[str, RoleConfig]
     guardrails: GuardrailsConfig
+    checks: tuple[CheckDef, ...] = ()  # empty: the default build check
     paused: bool = False
     halt: bool = False
     source: str = ""
@@ -146,42 +164,57 @@ def load(root: Path) -> EngineConfig:
     except OSError as e:
         raise ConfigError(f"{path}: unreadable: {e}") from None
     try:
-        data = tomllib.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
         raise ConfigError(f"{path}: invalid TOML: {e}") from None
-    return parse(data, str(path))
+    return loads(text, str(path))
+
+
+def loads(text: str, source: str = "engine.toml") -> EngineConfig:
+    """Parse engine.toml text, e.g. the base commit's copy read with `git show` (F3)."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{source}: invalid TOML: {e}") from None
+    return parse(data, source)
 
 
 def parse(data: dict[str, Any], source: str = "engine.toml") -> EngineConfig:
     t = _Table(data, source)
-    t.allow_keys("schema", "paused", "halt", "forge", "autonomy", "limits", "roles", "guardrails")
+    t.allow_keys("schema", "paused", "halt", "forge", "autonomy", "limits", "roles", "guardrails", "checks")
     schema = t.int("schema", None)
     if schema != SCHEMA:
         raise ConfigError(f"{source}: schema must be {SCHEMA}, got {schema!r}")
 
     f = t.table("forge", required=True)
-    f.allow_keys("url", "allow", "base", "identity")
+    f.allow_keys("url", "allow", "base", "identity", "remote")
     forge = ForgeConfig(
         url=f.str("url", None),
         allow=f.str_list("allow", DEFAULT_ALLOW),
         base=f.str("base", "main"),
         identity=f.str("identity", None, required=False),
+        remote=f.str("remote", "fork"),
     )
+    if forge.remote.startswith("-") or not re.fullmatch(r"[A-Za-z0-9._-]+", forge.remote):
+        raise ConfigError(f"{source}: forge.remote must be a plain git remote name, got {forge.remote!r}")
 
     a = t.table("autonomy")
-    a.allow_keys("level", "merge_strategy", "ready_label")
+    a.allow_keys("level", "merge_strategy", "ready_label", "hold_label")
     autonomy = AutonomyConfig(
         level=a.choice("level", LEVELS, "observe"),
         merge_strategy=a.choice("merge_strategy", MERGE_STRATEGIES, "propose-only"),
         ready_label=a.str("ready_label", "factory-ready"),
+        hold_label=a.str("hold_label", "factory-hold"),
     )
 
     lim = t.table("limits")
-    lim.allow_keys("max_jobs", "repair_rounds", "step_minutes")
+    lim.allow_keys("max_jobs", "repair_rounds", "step_minutes", "retry_minutes", "max_attempts")
     limits = LimitsConfig(
         max_jobs=lim.int("max_jobs", 1, minimum=1),
         repair_rounds=lim.int("repair_rounds", 2, minimum=0),
         step_minutes=lim.int("step_minutes", 120, minimum=1),
+        retry_minutes=lim.int("retry_minutes", 10, minimum=1),
+        max_attempts=lim.int("max_attempts", 5, minimum=1),
     )
 
     r = t.table("roles")
@@ -215,10 +248,41 @@ def parse(data: dict[str, Any], source: str = "engine.toml") -> EngineConfig:
         limits=limits,
         roles=roles,
         guardrails=guardrails,
+        checks=parse_checks(data.get("checks", _MISSING), source),
         paused=t.bool("paused", False),
         halt=t.bool("halt", False),
         source=source,
     )
+
+
+def parse_checks(raw: Any, source: str = "engine.toml") -> tuple[CheckDef, ...]:
+    """Validate `[[checks]]`. Absent is `()` (the default build check); anything malformed is an error.
+
+    `checks.trusted_specs` uses this same validator on the base commit's file (F3).
+    """
+    if raw is _MISSING or raw is None:
+        return ()
+    where = f"{source}: checks"
+    if not isinstance(raw, list) or not raw:
+        raise ConfigError(f"{where} must be a non-empty array of tables ([[checks]])")
+    out: list[CheckDef] = []
+    for i, entry in enumerate(raw):
+        if not isinstance(entry, dict):
+            raise ConfigError(f"{where}[{i}] must be a table")
+        unknown = sorted(set(entry) - set(CHECK_KEYS))
+        if unknown:
+            raise ConfigError(f"{where}[{i}]: unknown key(s) {', '.join(unknown)} (allowed: {', '.join(CHECK_KEYS)})")
+        cid, argv, timeout = entry.get("id"), entry.get("run"), entry.get("timeout", CHECK_DEFAULT_TIMEOUT)
+        if not isinstance(cid, str) or not _CHECK_ID.match(cid):
+            raise ConfigError(f"{where}[{i}].id must match {_CHECK_ID.pattern}")
+        if cid in {c.id for c in out}:
+            raise ConfigError(f"{where}: duplicate id {cid!r}")
+        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
+            raise ConfigError(f"{where}[{i}].run must be a non-empty list of non-empty strings")
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 1:
+            raise ConfigError(f"{where}[{i}].timeout must be an integer >= 1")
+        out.append(CheckDef(cid, tuple(argv), timeout))
+    return tuple(out)
 
 
 def _extend(base: tuple[str, ...], extra: tuple[str, ...]) -> tuple[str, ...]:

@@ -13,6 +13,7 @@ from typing import Callable
 
 from . import config as cfg
 from . import lock
+from . import session
 from .state import STATE_DIR
 
 Runner = Callable[[list[str]], "tuple[int, str]"]
@@ -111,6 +112,38 @@ def _allowlist(c: cfg.EngineConfig | None) -> Check:
     )
 
 
+def _copilot_flags(host: Host) -> Check:
+    name = "copilot supports required flags"
+    remedy = "Update Copilot CLI (npm install -g @github/copilot@latest); the engine needs every flag it passes."
+    if host.which("copilot") is None:
+        return Check(name, False, "copilot not found", remedy)
+    code, out = host.run(["copilot", "--help"])
+    if code != 0:
+        return Check(name, False, f"copilot --help exited {code}", remedy)
+    missing = session.missing_flags(out)
+    return Check(name, not missing, "missing " + ", ".join(missing) if missing else "all present", remedy)
+
+
+def _fork_remote(root: Path, host: Host, c: cfg.EngineConfig | None) -> Check:
+    name = "fork remote matches forge url"
+    if c is None:
+        return Check(name, False, "config not loaded", "Fix the engine config first.")
+    remote = c.forge.remote
+    remedy = f"Run: git remote add {remote} {c.forge.url}.git (or set [forge] remote); fetch and push URLs must match."
+    if host.which("git") is None:
+        return Check(name, False, "git not found", remedy)
+    want = cfg.normalize_url(c.forge.url)
+    for kind in ([], ["--push"]):
+        code, out = host.run(["git", "-C", str(root), "remote", "get-url", "--all", *kind, remote])
+        urls = [u.strip() for u in out.splitlines() if u.strip()]
+        if code != 0 or not urls:
+            return Check(name, False, f"git remote {remote!r} not found", remedy)
+        wrong = [u for u in urls if cfg.normalize_url(u) != want]
+        if wrong:
+            return Check(name, False, f"remote {remote!r} {'push' if kind else 'fetch'} URL {wrong[0]}", remedy)
+    return Check(name, True, f"{remote} -> {c.forge.url}")
+
+
 def run_checks(root: Path, host: Host) -> list[Check]:
     config_check, c = _config(root)
     return [
@@ -119,8 +152,10 @@ def run_checks(root: Path, host: Host) -> list[Check]:
         _tool(host, "gh", "Install GitHub CLI (winget install GitHub.cli)."),
         _gh_auth(host),
         _tool(host, "copilot", "Install Copilot CLI (npm install -g @github/copilot)."),
+        _copilot_flags(host),
         config_check,
         _lock(root),
         _state_writable(root),
         _allowlist(c),
+        _fork_remote(root, host, c),
     ]

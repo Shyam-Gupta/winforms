@@ -7,7 +7,7 @@ it, is "unknown", which parks the job.
 
 Intent args, each falling back to the job record where one exists:
   claim / release : item (job.item), claimant (forge identity)
-  publish         : branch (job.branch)
+  publish         : branch (job.branch); with head, done only once the open change is at that head
   mark-ready      : change (job.change)
   merge           : change (job.change), head (job.head)
   close           : item (job.item)
@@ -47,7 +47,13 @@ def _reconcile(forge: EngineForge, job: Job, intent: Intent) -> str:
         return (DONE if holds else NOT_DONE) if op == "claim" else (NOT_DONE if holds else DONE)
     if op == "publish":
         found = forge.find_change(_arg(intent, "branch", job.branch))
-        return DONE if found is not None else NOT_DONE
+        head = intent.args.get("head")
+        if found is None:
+            return NOT_DONE
+        if head:
+            # A re-publish (repair round) is done only when the open change carries the new head.
+            return DONE if found.state == "open" and found.head.lower() == str(head).lower() else NOT_DONE
+        return DONE
     if op == "mark-ready":
         ch = forge.change(_arg(intent, "change", job.change))
         if ch.state == "merged" or (ch.state == "open" and not ch.draft):

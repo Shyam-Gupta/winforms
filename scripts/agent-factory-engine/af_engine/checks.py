@@ -11,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import subprocess
 import time
 import tomllib
@@ -19,13 +18,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from . import config as cfg
 from . import session
 from .worktree import WorktreeError, head as git_head, is_sha, run_git
 
 ENGINE_TOML = ".agent-factory/engine.toml"
 CHECKS_DIR = "checks"
 CACHE_FILE = "results.json"
-_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 class ChecksError(Exception):
@@ -89,30 +88,13 @@ def trusted_specs(
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise ChecksError(f"{ENGINE_TOML}@{base_sha[:12]}: invalid TOML: {e}") from None
-    raw = data.get("checks")
-    if raw is None:
+    if "checks" not in data:
         return list(DEFAULT_SPECS)
-    where = f"{ENGINE_TOML}@{base_sha[:12]}: checks"
-    if not isinstance(raw, list) or not raw:
-        raise ChecksError(f"{where} must be a non-empty array of tables")
-    specs: list[CheckSpec] = []
-    for i, entry in enumerate(raw):
-        if not isinstance(entry, dict):
-            raise ChecksError(f"{where}[{i}] must be a table")
-        unknown = sorted(set(entry) - {"id", "run", "timeout"})
-        if unknown:
-            raise ChecksError(f"{where}[{i}]: unknown key(s) {', '.join(unknown)}")
-        cid, argv, timeout = entry.get("id"), entry.get("run"), entry.get("timeout", 3600)
-        if not isinstance(cid, str) or not _ID.match(cid):
-            raise ChecksError(f"{where}[{i}].id must match {_ID.pattern}")
-        if cid in {s.id for s in specs}:
-            raise ChecksError(f"{where}: duplicate id {cid!r}")
-        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
-            raise ChecksError(f"{where}[{i}].run must be a non-empty list of non-empty strings")
-        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 1:
-            raise ChecksError(f"{where}[{i}].timeout must be an integer >= 1")
-        specs.append(CheckSpec(cid, tuple(argv), timeout))
-    return specs
+    try:
+        defs = cfg.parse_checks(data["checks"], f"{ENGINE_TOML}@{base_sha[:12]}")
+    except cfg.ConfigError as e:
+        raise ChecksError(str(e)) from None
+    return [CheckSpec(d.id, d.run, d.timeout) for d in defs]
 
 
 # --- running ----------------------------------------------------------------------------------------------------

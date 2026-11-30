@@ -21,6 +21,12 @@ from typing import Any, Callable
 STATE_DIR = ".factory"
 VERSION = 1
 PARK_KINDS = ("auto", "human")
+# Job stages, in loop order (see loop.py). `done` and `released` are terminal.
+STAGES = (
+    "claim", "fix", "publish", "test", "gate", "review", "repair", "propose", "ready", "waiting",
+    "merge", "close", "release", "done", "released",
+)
+TERMINAL = ("done", "released")
 _JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _FIELDS = {
     "version", "id", "item", "stage", "branch", "head", "change", "parked",
@@ -271,13 +277,19 @@ class StateStore:
         self.log("intent.begin", job=job.id, intent=intent.id, op=op, args=intent.args)
         return intent
 
-    def finish_intent(self, job: Job, result: str) -> Job:
+    def finish_intent(self, job: Job, result: str, stage: str | None = None) -> Job:
+        """Clear the pending intent; with `stage`, advance in the same atomic write so a crash cannot split them."""
         if job.intent is None:
             raise StateError(f"job {job.id} has no pending intent")
         intent = job.intent
+        before = job.stage
         job.intent = None
+        if stage is not None:
+            job.stage = stage
         self.save(job)
         self.log("intent.finish", job=job.id, intent=intent.id, op=intent.op, result=result)
+        if stage is not None and stage != before:
+            self.log("job.stage", job=job.id, before=before, after=stage)
         return job
 
     def park(self, job: Job, reason: str, kind: str, retry_at: str | None = None) -> Job:

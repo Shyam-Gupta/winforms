@@ -70,6 +70,31 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(cfg.ConfigError, "forge is required"):
             cfg.parse({"schema": 1})
 
+    def test_checks_tables_and_loop_keys(self):
+        c = parse(checks=[{"id": "build", "run": ["cmd", "/c", "build.cmd"], "timeout": 60}, {"id": "t", "run": ["x"]}],
+                  forge={**MINIMAL["forge"], "remote": "myfork"}, limits={"retry_minutes": 3, "max_attempts": 2},
+                  autonomy={"hold_label": "wait"})
+        self.assertEqual(c.checks, (cfg.CheckDef("build", ("cmd", "/c", "build.cmd"), 60),
+                                    cfg.CheckDef("t", ("x",), cfg.CHECK_DEFAULT_TIMEOUT)))
+        self.assertEqual((c.forge.remote, c.limits.retry_minutes, c.limits.max_attempts, c.autonomy.hold_label),
+                         ("myfork", 3, 2, "wait"))
+        self.assertEqual(parse().checks, ())
+        bad = [
+            {"checks": {"id": "x", "run": ["a"]}},
+            {"checks": [{"id": "x", "run": ["a"], "shell": True}]},
+            {"checks": [{"id": "x"}]},
+            {"checks": [{"id": "x", "run": []}]},
+            {"checks": [{"id": "x", "run": "build.cmd"}]},
+            {"checks": [{"id": "x y", "run": ["a"]}]},
+            {"checks": [{"id": "x", "run": ["a"], "timeout": 0}]},
+            {"checks": [{"id": "x", "run": ["a"]}, {"id": "x", "run": ["b"]}]},
+            {"forge": {**MINIMAL["forge"], "remote": "-x"}},
+            {"limits": {"max_attempts": 0}},
+        ]
+        for extra in bad:
+            with self.subTest(extra=extra), self.assertRaises(cfg.ConfigError):
+                parse(**extra)
+
     def test_builtin_lists_only_extend(self):
         c = parse(
             guardrails={"human_review_paths": ["src/Foo/**", ".github/**"]},

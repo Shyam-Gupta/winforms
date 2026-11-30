@@ -9,8 +9,17 @@ is configured by `.agent-factory/engine.toml`. Code and usage: [the package READ
 One `factory-ready` issue becomes one job:
 
 ```text
-intake → claim → fix → publish → test → review → (repair → test → review)* → gate → ready-for-review → close
+intake → claim → fix → publish → test → gate ⇄ review / repair → propose → ready → waiting → (merge) → close → release → done
 ```
+
+Each cycle advances every job by at most one recoverable step. Intake admits open issues on the fork that carry the
+ready label, in the order the forge returns them (oldest first). It skips items already tracked, items carrying the
+hold label, and items someone else has claimed, up to `max_jobs` active jobs. At `propose` the engine marks the draft
+PR ready and posts a gate summary comment. When a person merges the PR, the engine closes the issue, releases the
+claim and removes the worktree. If the PR is closed unmerged, the engine releases the claim and parks the job for a
+person. Parked jobs are still watched for a merge or close. `auto` parks retry with exponential backoff
+(`retry_minutes`, doubling, capped at 6 hours) and become `human` after `max_attempts`. An exception in one job is
+recorded and retried without stopping the cycle.
 
 Every forge write is preceded by a durable intent (F10). On start the engine reconciles each pending intent against
 the forge before doing anything new (F12). A job that cannot continue is parked with a reason and a class: `auto`
@@ -41,7 +50,17 @@ ignored.
 | `merge-low-risk` | Also merge exact-head changes within the low-risk size limits, if `merge_strategy = "direct"` |
 | `merge-within-policy` | Also merge any change the gate allows, if `merge_strategy = "direct"` |
 
-`paused = true` stops new work; `halt = true` stops the engine entirely. Both are read from the profile.
+`paused = true` stops new work; `halt = true` stops the engine entirely. The engine reads both from the working tree
+and from `engine.toml` on the base branch of the fork remote (F3), and either copy can pause or halt it. The same goes
+for the rest of the policy: it uses the lower autonomy level, the smaller limits, the union of human-review paths, and
+the base branch's `[[checks]]`. If the base branch has no `engine.toml`, the gate refuses.
+
+## Publishing
+
+The engine pushes only `factory/<job>` branches, and only to `[forge] remote` (default `fork`). Before every push it
+checks that the remote's fetch and push URLs normalize to `[forge] url`, and refuses otherwise. It uses
+`--force-with-lease` only on its own job branch, and only against the head it last pushed. Sessions never push:
+`git push` is on the deny list.
 
 ## Divergence from upstream agent-factory
 
@@ -61,10 +80,23 @@ ignored.
 | Phase | Scope | Status |
 |---|---|---|
 | E0 | Package skeleton, CLI (`cycle`, `run`, `status`, `stop`, `resume`, `doctor`), strict `engine.toml`, lock-hash check | Done |
-| E1 | State store under `.factory/`, intent journal, controller lease, startup recovery | Done; reconcile is stubbed as `unknown` (parks jobs) until E2 |
-| E2 | Forge operations on the fork, fake forge with fault injection, conformance suite | Not started |
-| E3 | Copilot CLI session runner, deny list, caps, result contract | Not started |
-| E4 | Build and test checks bound to the exact head | Not started |
-| E5 | Gate as a pure function | Not started |
-| E6 | Loop, intake and admission | Not started (`cycle` exits 3) |
+| E1 | State store under `.factory/`, intent journal, controller lease, startup recovery | Done |
+| E2 | Forge operations on the fork, fake forge with fault injection, conformance suite | Done; live conformance is opt-in (`AF_LIVE=1`) and has not been run here |
+| E3 | Copilot CLI session runner, deny list, caps, result contract | Done |
+| E4 | Build and test checks bound to the exact head | Done |
+| E5 | Gate as a pure function | Done |
+| E6 | Loop, intake and admission; `cycle`, `run`; doctor checks Copilot CLI flags and the fork remote | Done |
 | E7 | Pilot on the fork | Not started |
+
+## Known gaps
+
+- Marking a PR ready (GraphQL), merging and the other `GitHubForge` writes have only been exercised against
+  `FakeForge`. The live conformance suite has not been run.
+- The Copilot CLI usage file format and its credit units are assumed, not verified against a real session. A session
+  whose usage cannot be read, including a failed one, makes the gate hold the job for a person (F7).
+- The push guard checks remote URLs only. It does not contain git credential helpers or `url.*.insteadOf` rewrites,
+  and sessions run as the same OS user as the controller.
+- A job held for a person keeps its `max_jobs` slot until it is resumed, released or finished.
+- If the engine crashes after a publish lands but before the intent clears, recovery advances the job from the forge's
+  view. The next cycle then fills in the published head and change number again.
+- Intake order is whatever order the forge's item listing returns.

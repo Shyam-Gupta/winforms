@@ -47,6 +47,9 @@ class ReconcileTests(unittest.TestCase):
         self.change()
         self.assertEqual(self.check("publish", branch="af/1"), DONE)
         self.assertEqual(self.check("publish", branch=None), UNKNOWN)
+        # A re-publish records the new head; done only once the open change is at it.
+        self.assertEqual(self.check("publish", {"branch": "af/1", "head": H1}), DONE)
+        self.assertEqual(self.check("publish", {"branch": "af/1", "head": H2}), NOT_DONE)
 
     def test_mark_ready(self):
         ref = self.change()

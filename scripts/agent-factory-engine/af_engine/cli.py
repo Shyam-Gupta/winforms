@@ -4,21 +4,34 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
-from typing import TextIO
+from typing import Callable, TextIO
 
 from . import config as cfg
+from . import loop
 from .doctor import Host, run_checks
+from .forge import ForgeError
 from .lease import Lease, LeaseHeld
+from .reconcile import make_reconcile
 from .recovery import recover
-from .state import Intent, Job, StateError, StateStore, Unreadable
+from .state import StateError, StateStore, Unreadable
 
 EXIT_OK = 0
 EXIT_FAIL = 1
 EXIT_USAGE = 2
-EXIT_NOT_IMPLEMENTED = 3
 
 STOP_REASON = "stopped by operator"
+STOP_FILE = "stop"  # in .factory/: `run` stops before its next cycle when this file exists
+DEFAULT_INTERVAL = 300
+
+DepsFactory = Callable[[cfg.EngineConfig], loop.Deps]
+
+
+def default_deps(c: cfg.EngineConfig) -> loop.Deps:
+    from .github import GitHubForge
+
+    return loop.Deps(forge=GitHubForge.from_config(c.forge))
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -26,7 +39,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--root", required=True, type=Path, help="repository root")
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("cycle", help="one pass: recover, advance jobs, admit new work")
-    sub.add_parser("run", help="repeat cycles")
+    rp = sub.add_parser("run", help=f"repeat cycles until .factory/{STOP_FILE} exists")
+    rp.add_argument("--interval", type=int, default=DEFAULT_INTERVAL, help="seconds between cycles")
+    rp.add_argument("--max-cycles", type=int, default=0, help="stop after this many cycles (0: no limit)")
     sub.add_parser("status", help="list jobs")
     for name, text in (("stop", "park a job for a person"), ("resume", "unpark a job")):
         sp = sub.add_parser(name, help=text)
@@ -35,14 +50,16 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
-def _unknown_reconcile(job: Job, intent: Intent) -> str:
-    # Forge reconciliation arrives with E2. Until then nothing can be confirmed, so fail closed.
-    return "unknown"
-
-
-def main(argv: list[str] | None = None, host: Host | None = None, out: TextIO | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    host: Host | None = None,
+    out: TextIO | None = None,
+    deps_factory: DepsFactory | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
     out = out or sys.stdout
     host = host or Host()
+    deps_factory = deps_factory or default_deps
     args = _parser().parse_args(argv)
     root: Path = args.root
     if not root.is_dir():
@@ -53,14 +70,41 @@ def main(argv: list[str] | None = None, host: Host | None = None, out: TextIO | 
     store = StateStore(root)
     if args.command == "status":
         return _status(store, out)
+    if args.command == "run":
+        return _run(root, store, out, deps_factory, sleep, args.interval, args.max_cycles)
     try:
         with Lease(store.dir):
-            if args.command in ("cycle", "run"):
-                return _cycle(root, store, out)
+            if args.command == "cycle":
+                return _cycle(root, store, out, deps_factory)
             return _set_parked(store, args.job, stop=args.command == "stop", out=out)
     except LeaseHeld as e:
         print(f"error: {e}", file=out)
         return EXIT_FAIL
+
+
+def _run(root: Path, store: StateStore, out: TextIO, deps_factory: DepsFactory, sleep: Callable[[float], None],
+         interval: int, max_cycles: int) -> int:
+    """Cycles under a fresh lease each, so `stop`/`resume` can run in between. Exit 1 if the last cycle failed."""
+    if interval < 0 or max_cycles < 0:
+        print("error: --interval and --max-cycles must not be negative", file=out)
+        return EXIT_USAGE
+    stop = store.dir / STOP_FILE
+    n, code = 0, EXIT_OK
+    while True:
+        if stop.exists():
+            print(f"{stop} exists: stopping", file=out)
+            return code
+        n += 1
+        print(f"--- cycle {n} ---", file=out)
+        try:
+            with Lease(store.dir):
+                code = _cycle(root, store, out, deps_factory)
+        except LeaseHeld as e:
+            print(f"error: {e}", file=out)
+            code = EXIT_FAIL
+        if code == EXIT_USAGE or (max_cycles and n >= max_cycles):
+            return code
+        sleep(interval)
 
 
 def _doctor(root: Path, host: Host, out: TextIO) -> int:
@@ -74,7 +118,7 @@ def _doctor(root: Path, host: Host, out: TextIO) -> int:
     return EXIT_OK if failed == 0 else EXIT_FAIL
 
 
-def _cycle(root: Path, store: StateStore, out: TextIO) -> int:
+def _cycle(root: Path, store: StateStore, out: TextIO, deps_factory: DepsFactory) -> int:
     try:
         c = cfg.load(root)
     except cfg.ConfigError as e:
@@ -83,19 +127,33 @@ def _cycle(root: Path, store: StateStore, out: TextIO) -> int:
     if c.halt:
         print("halt = true in engine config: doing nothing", file=out)
         return EXIT_OK
+    refusal = c.forge.write_refusal()
+    if refusal:
+        print(f"error: {refusal}", file=out)
+        return EXIT_USAGE
     store.ensure()
-    report = recover(store, _unknown_reconcile)
-    print(
-        f"recovery: {len(report.done)} done, {len(report.not_done)} not done, "
-        f"{len(report.parked)} parked, {len(report.unreadable)} unreadable",
-        file=out,
-    )
-    if store.blocks_new_work():
-        print("new work blocked: unreadable job record(s); fix or remove them (see status)", file=out)
-    if c.paused:
-        print("paused = true in engine config: no new work", file=out)
-    print("loop not implemented yet (E6): no jobs advanced or admitted", file=out)
-    return EXIT_NOT_IMPLEMENTED
+    try:
+        deps = deps_factory(c)
+        report = recover(store, make_reconcile(deps.forge))
+        print(
+            f"recovery: {len(report.done)} done, {len(report.not_done)} not done, "
+            f"{len(report.parked)} parked, {len(report.unreadable)} unreadable",
+            file=out,
+        )
+        if store.blocks_new_work():
+            print("new work blocked: unreadable job record(s); fix or remove them (see status)", file=out)
+        result = loop.run_cycle(root, store, c, deps)
+    except (loop.LoopError, ForgeError, StateError, OSError) as e:
+        print(f"error: {type(e).__name__}: {e}", file=out)
+        return EXIT_FAIL
+    if result.dry_run:
+        print("autonomy is observe: dry run, nothing was written", file=out)
+    for line in result.lines:
+        print(line, file=out)
+    for err in result.errors:
+        print(f"error: {err}", file=out)
+    print(f"cycle: {len(result.admitted)} admitted, {len(result.errors)} job error(s)", file=out)
+    return EXIT_FAIL if result.errors else EXIT_OK
 
 
 def _status(store: StateStore, out: TextIO) -> int:
@@ -110,6 +168,10 @@ def _status(store: StateStore, out: TextIO) -> int:
         line = f"{j.id}  item #{j.item}  stage {j.stage}  since {j.updated}"
         if j.change is not None:
             line += f"  change #{j.change}"
+        if j.head:
+            line += f"  head {j.head[:12]}"
+        if j.repair_round:
+            line += f"  repair round {j.repair_round}"
         if j.intent is not None:
             line += f"  pending {j.intent.op}"
         if j.parked is not None:

@@ -9,16 +9,20 @@ halt = false     # true: kill switch, the engine does nothing
 # Writes go only to the fork. https://github.com/dotnet/winforms is always refused.
 url = "https://github.com/Shyam-Gupta/winforms"
 allow = ["https://github.com/Shyam-Gupta/winforms"]
+remote = "fork"   # local git remote for job branches; its push URL must be `url`
 
 [autonomy]
 level = "propose"            # open and gate changes; a person merges
 merge_strategy = "direct"    # merges are allowed on the fork, but only levels merge-* use it
 ready_label = "factory-ready"
+hold_label = "factory-hold"  # intake skips items carrying this label
 
 [limits]
 max_jobs = 1
 repair_rounds = 2
-step_minutes = 120
+step_minutes = 120   # cap on any one session or check
+retry_minutes = 10   # first backoff after a retryable failure; doubles per attempt
+max_attempts = 5     # retryable failures in a row before a job waits for a person
 
 [roles.author]
 model = "claude-sonnet-5.5"
@@ -36,3 +40,9 @@ minutes = 60
 human_review_paths = []
 low_risk_max_files = 5
 low_risk_max_lines = 200
+
+# Local checks, run at the exact head in the job worktree. Read from the base commit (F3), never the change.
+[[checks]]
+id = "build"
+run = ["cmd", "/c", "build.cmd"]
+timeout = 3600

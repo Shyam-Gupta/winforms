@@ -18,11 +18,23 @@ python -m af_engine --root ..\.. doctor            # host and repository prerequ
 python -m af_engine --root ..\.. status            # jobs, stages, parked reasons
 python -m af_engine --root ..\.. stop <job>        # park a job for a person (keeps the claim)
 python -m af_engine --root ..\.. resume <job>      # unpark a job
-python -m af_engine --root ..\.. cycle             # one pass (E0/E1: lease + recovery only, exits 3)
+python -m af_engine --root ..\.. cycle             # one pass: lease, recovery, advance each job one step, intake
+python -m af_engine --root ..\.. run --interval 300 [--max-cycles N]   # repeat; stops when .factory\stop exists
 ```
 
-Exit codes: `0` ok, `1` failure (doctor check failed, lease held, unknown job), `2` usage or config error, `3` loop not
-implemented yet.
+`cycle` reads policy from both the working tree and the base branch on the fork remote (F3) and applies the stricter
+of the two. At `observe` it writes nothing and prints what it would do. Each job moves one recoverable step per cycle:
+
+```text
+claim → fix → publish → test → gate ⇄ review/repair → propose → ready → waiting → (merge) → close → release → done
+```
+
+Every forge write is journaled (intent → write → clear). The engine pushes only `factory/<job>` branches, and only to
+`[forge] remote` after checking that its push URL is `[forge] url`. It never merges at `propose`: it marks the PR ready
+and posts a gate summary, and a person merges. Local checks come from `[[checks]]` in the base branch's engine.toml.
+
+Exit codes: `0` ok, `1` failure (doctor check failed, lease held, unknown job, a job error in the cycle, base branch
+unreadable), `2` usage or config error (including a forge URL that is not allowed).
 
 ## Test
 
@@ -36,5 +48,10 @@ python -m unittest discover -s tests -v
 | Phase | Scope | Status |
 |---|---|---|
 | E0 | CLI skeleton, strict `engine.toml`, harness lock check, `doctor` | Done |
-| E1 | State store, intent journal, controller lease, recovery | Done (forge reconcile is stubbed as `unknown` until E2) |
-| E2–E7 | Forge ops, sessions, checks, gate, loop, pilot | Not started |
+| E1 | State store, intent journal, controller lease, recovery | Done |
+| E2 | Forge ops (`GitHubForge`), `FakeForge` with fault injection, reconcile | Done; live conformance tests are opt-in (`AF_LIVE=1`) |
+| E3 | Copilot CLI session runner | Done |
+| E4 | Exact-head local checks | Done |
+| E5 | Gate | Done |
+| E6 | Loop, intake, admission, publish, `cycle`/`run` | Done; see known gaps in engine.md |
+| E7 | Pilot on the fork | Not started |

@@ -5,8 +5,10 @@ import unittest
 from pathlib import Path
 
 from af_engine import config as cfg
-from af_engine.cli import EXIT_FAIL, EXIT_NOT_IMPLEMENTED, EXIT_OK, main
+from af_engine import loop, session
+from af_engine.cli import EXIT_FAIL, EXIT_OK, EXIT_USAGE, main
 from af_engine.doctor import Host
+from af_engine.forge import FakeForge
 from af_engine.lease import Lease
 from af_engine.state import StateStore
 
@@ -15,13 +17,18 @@ from test_lock import copy_locked_tree
 REPO = Path(__file__).resolve().parents[3]
 
 
-def fake_host(missing=(), gh_auth_code=0, python=(3, 12, 0)):
+def fake_host(missing=(), gh_auth_code=0, python=(3, 12, 0), help_flags=session.REQUIRED_FLAGS,
+              remote_url="https://github.com/Shyam-Gupta/winforms.git"):
     calls = []
 
     def run(argv):
         calls.append(argv)
         if argv[:3] == ["gh", "auth", "status"]:
             return gh_auth_code, "You are not logged into any GitHub hosts." if gh_auth_code else "Logged in"
+        if argv[:2] == ["copilot", "--help"]:
+            return 0, "Options:\n" + "".join(f"  {f} <value>\n" for f in help_flags)
+        if argv[:1] == ["git"] and "get-url" in argv:
+            return (0, remote_url + "\n") if remote_url else (2, "error: No such remote 'fork'")
         return 0, ""
 
     host = Host(run=run, which=lambda name: None if name in missing else f"C:\\bin\\{name}.exe", python=python)
@@ -39,9 +46,11 @@ class CliTests(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def cli(self, *argv, host=None):
+    def cli(self, *argv, host=None, forge=None, sleep=None):
         out = io.StringIO()
-        code = main(["--root", str(self.root), *argv], host=host or fake_host()[0], out=out)
+        forge = forge or FakeForge()
+        code = main(["--root", str(self.root), *argv], host=host or fake_host()[0], out=out,
+                    deps_factory=lambda c: loop.Deps(forge=forge), sleep=sleep or (lambda s: None))
         return code, out.getvalue()
 
     def test_doctor_all_green(self):
@@ -62,11 +71,22 @@ class CliTests(unittest.TestCase):
         )
         code, out = self.cli("doctor", host=host)
         self.assertEqual(code, EXIT_FAIL)
-        for name in ("python >= 3.11", "copilot on PATH", "gh authenticated", "harness lock", "forge url"):
+        for name in ("python >= 3.11", "copilot on PATH", "copilot supports required flags", "gh authenticated",
+                     "harness lock", "forge url", "fork remote matches"):
             self.assertIn(f"[FAIL] {name}", out)
         self.assertIn("gh auth login", out)
         self.assertIn("[ok] engine config valid", out)
-        self.assertIn("doctor: 4 ok, 5 failed", out)
+        self.assertIn("doctor: 4 ok, 7 failed", out)
+
+    def test_doctor_missing_copilot_flags_and_remote(self):
+        host, _ = fake_host(help_flags=session.REQUIRED_FLAGS[1:], remote_url=None)
+        code, out = self.cli("doctor", host=host)
+        self.assertEqual(code, EXIT_FAIL)
+        self.assertIn(f"[FAIL] copilot supports required flags: missing {session.REQUIRED_FLAGS[0]}", out)
+        self.assertIn("[FAIL] fork remote matches forge url: git remote 'fork' not found", out)
+        host, _ = fake_host(remote_url="https://github.com/dotnet/winforms.git")
+        out = self.cli("doctor", host=host)[1]
+        self.assertIn("[FAIL] fork remote matches forge url: remote 'fork' fetch URL https://github.com/dotnet", out)
 
     def test_doctor_invalid_config(self):
         (self.root / cfg.CONFIG_PATH).write_text("schema = 1\nbogus = 1\n", encoding="utf-8")
@@ -97,14 +117,31 @@ class CliTests(unittest.TestCase):
         self.assertIn("bad  UNREADABLE", out)
         self.assertIn("blocks new work", out)
 
-    def test_cycle_recovers_then_reports_not_implemented(self):
-        job = self.store.create("issue-1", "1")
-        self.store.begin_intent(job, "claim", {})
-        code, out = self.cli("cycle")
-        self.assertEqual(code, EXIT_NOT_IMPLEMENTED)
-        self.assertIn("loop not implemented yet", out)
-        self.assertIn("1 parked", out)  # no forge yet, so the intent is unknown and the job parks
-        self.assertEqual(self.store.load("issue-1").parked.kind, "auto")
+    def test_cycle_recovers_with_forge_then_fails_closed_without_base(self):
+        forge = FakeForge()
+        ref = forge.add_item("x", labels=("factory-ready",))
+        forge.claim(ref, forge.login, "op")
+        job = self.store.create(f"issue-{ref}", ref)
+        self.store.begin_intent(job, "claim", {"item": ref, "next": "fix"})
+        code, out = self.cli("cycle", forge=forge)
+        self.assertIn("recovery: 1 done", out)
+        self.assertEqual(self.store.load(f"issue-{ref}").stage, "fix")
+        # This root is not a git repository, so the base branch policy cannot be read: fail closed.
+        self.assertEqual(code, EXIT_FAIL, out)
+        self.assertIn("cannot read the base branch", out)
+
+    def test_run_honours_stop_file_and_max_cycles(self):
+        self.store.ensure()
+        (self.store.dir / "stop").write_text("", encoding="utf-8")
+        code, out = self.cli("run")
+        self.assertEqual(code, EXIT_OK)
+        self.assertIn("stopping", out)
+        (self.store.dir / "stop").unlink()
+        sleeps = []
+        code, out = self.cli("run", "--max-cycles", "2", "--interval", "7", sleep=sleeps.append)
+        self.assertEqual(code, EXIT_FAIL)  # each cycle fails closed here (no git base)
+        self.assertEqual((out.count("--- cycle"), sleeps), (2, [7]))
+        self.assertEqual(self.cli("run", "--interval", "-1")[0], EXIT_USAGE)
 
     def test_writes_refused_while_another_controller_holds_lease(self):
         self.store.create("issue-1", "1")

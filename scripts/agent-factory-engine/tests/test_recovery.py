@@ -79,6 +79,18 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(report.parked, ["j"])
         self.assertEqual(self.store.load("j").parked.kind, "human")
 
+    def test_next_arg_and_comment_advance(self):
+        job = self.store.create("a", "a")
+        self.store.begin_intent(job, "mark-ready", {"next": "merge"})
+        job = self.store.create("b", "b")
+        self.store.begin_intent(job, "comment", {"ref": "5"})
+        job = self.store.create("c", "c")
+        self.store.begin_intent(job, "claim", {"next": "not-a-stage"})
+        report = recover(self.store, lambda j, i: "done")
+        self.assertEqual(sorted(report.done), ["a", "b", "c"])
+        self.assertEqual([self.store.load(x).stage for x in "abc"], ["merge", "waiting", "fix"])
+        self.assertIsNone(self.store.load("b").parked)
+
     def test_unreadable_reported(self):
         self.store.ensure()
         (self.store.jobs_dir / "bad.json").write_text("{", encoding="utf-8")
