@@ -161,6 +161,7 @@ class LoopTests(unittest.TestCase):
         self.forge = GitFakeForge(self.root)
         self.runner = ScriptedRunner([])
         self.check_codes = []
+        self.check_heads = []
         self.test_codes, self.test_runs = [], []
         self.crash_at = None
         self.crash_points = set()
@@ -194,6 +195,7 @@ class LoopTests(unittest.TestCase):
                 stdout.write(b"  Failed Fix.Tests.Value [1 ms]\n  Assert.Equal() Failure: expected 1")
             return session._FakeProc(code, False)
         code = self.check_codes.pop(0) if self.check_codes else 0
+        self.check_heads.append(git(cwd, "rev-parse", "HEAD"))
         return session._FakeProc(code, False)
 
     def crash(self, point, op):
@@ -286,6 +288,36 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(j.parked.kind, "human")
         self.assertIn("repair limit", j.parked.reason)
         self.assertNotIn("mark_ready", self.forge.ops())
+
+    def test_recheck_after_environment_failure_reruns_checks_at_same_head(self):
+        ref = self.forge.add_item("x", labels=("factory-ready",))
+        self.check_codes = [1]  # the environment is broken: checks fail whatever the author does
+        nothing = session.FakeStep(result={"summary": "nothing to fix", "tests": [], "status": "done", "notes": ""},
+                                   usage=session.fake_usage(1.0, (AUTHOR_MODEL,)))
+        self.runner.steps += [author(), nothing, reviewer()]
+        j = self.run_until("repair", ref, parked=True)
+        self.assertIn("committed nothing new", j.parked.reason)
+        self.assertEqual((j.repair_round, self.check_heads), (1, [j.head]))
+        self.cycle()  # cached results would keep failing; the job stays held
+        self.assertEqual(self.check_heads, [j.head])
+
+        out = io.StringIO()
+        code = main(["--root", str(self.root), "recheck", j.id, "--reset-repairs"], out=out,
+                    deps_factory=lambda c: self.deps)
+        self.assertEqual(code, EXIT_OK, out.getvalue())
+        k = self.job(ref)
+        self.assertEqual((k.stage, k.repair_round, k.parked), ("test", 0, None))
+        self.assertNotIn("checks", k.extra)
+        self.assertNotIn("decision", k.extra)
+
+        k = self.run_until("waiting", ref)
+        self.assertEqual(k.head, j.head)
+        self.assertEqual(self.check_heads, [j.head, j.head])  # re-ran at the same head, not served from cache
+        self.assertTrue(all(c["ok"] for c in k.extra["checks"]))
+        self.assertEqual(k.repair_round, 0)
+        self.assertEqual(len(self.runner.calls), 3)  # author, repair author, reviewer
+        events = [json.loads(line)["event"] for line in self.store.log_path.read_text(encoding="utf-8").splitlines()]
+        self.assertIn("job.recheck", events)
 
     def test_failing_targeted_tests_drive_repair(self):
         (self.root / ".dotnet").mkdir()

@@ -76,6 +76,8 @@ ENV_ALLOW = (
     # MSBuild reads $(OS) from the environment; without OS=Windows_NT, Arcade takes its non-Windows paths.
     "OS", "PROCESSOR_IDENTIFIER", "PROCESSOR_LEVEL", "PROCESSOR_REVISION", "ALLUSERSPROFILE", "PUBLIC",
     "COMMONPROGRAMW6432", "COMPUTERNAME",
+    # NuGet package caches only, so job builds share the developer's cache; credential/plugin variables stay out.
+    "NUGET_PACKAGES", "NUGET_HTTP_CACHE_PATH",
 )
 ENV_ALLOW_PREFIXES = ("DOTNET_",)
 ENV_DROP = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "COPILOT_GITHUB_TOKEN")

@@ -18,6 +18,7 @@ python -m af_engine --root ..\.. doctor            # host and repository prerequ
 python -m af_engine --root ..\.. status            # jobs, stages, parked reasons
 python -m af_engine --root ..\.. stop <job>        # park a job for a person (keeps the claim)
 python -m af_engine --root ..\.. resume <job>      # unpark a job
+python -m af_engine --root ..\.. recheck <job> [--reset-repairs]   # discard cached checks at the job's head; re-run them
 python -m af_engine --root ..\.. cycle             # one pass: lease, recovery, advance each job one step, intake
 python -m af_engine --root ..\.. run --interval 300 [--max-cycles N]   # repeat; stops when .factory\stop exists
 ```

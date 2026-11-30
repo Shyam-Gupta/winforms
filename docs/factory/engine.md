@@ -135,7 +135,7 @@ checks that the remote's fetch and push URLs normalize to `[forge] url`, and ref
 
 | Phase | Scope | Status |
 |---|---|---|
-| E0 | Package skeleton, CLI (`cycle`, `run`, `status`, `stop`, `resume`, `doctor`), strict `engine.toml`, lock-hash check | Done |
+| E0 | Package skeleton, CLI (`cycle`, `run`, `status`, `stop`, `resume`, `recheck`, `doctor`), strict `engine.toml`, lock-hash check | Done |
 | E1 | State store under `.factory/`, intent journal, controller lease, startup recovery | Done |
 | E2 | Forge operations on the fork, fake forge with fault injection, conformance suite | Done; live conformance is opt-in (`AF_LIVE=1`); its read-only checks passed once against the fork |
 | E3 | Copilot CLI session runner, deny list, caps, result contract | Done |

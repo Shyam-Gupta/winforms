@@ -10,7 +10,7 @@ from af_engine.cli import EXIT_FAIL, EXIT_OK, EXIT_USAGE, main
 from af_engine.doctor import Host
 from af_engine.forge import FakeForge
 from af_engine.lease import Lease
-from af_engine.state import StateStore
+from af_engine.state import Job, StateStore
 
 from test_lock import copy_locked_tree
 
@@ -109,6 +109,60 @@ class CliTests(unittest.TestCase):
         self.assertIsNone(self.store.load("issue-1").parked)
         self.assertIn("not parked", self.cli("resume", "issue-1")[1])
         self.assertEqual(self.cli("stop", "nope")[0], EXIT_FAIL)
+
+    def recheck_job(self, stage="repair", head="a" * 40):
+        job = self.store.create("issue-1", "1", stage)
+        job.head, job.change, job.repair_round = head, 7, 2
+        job.extra.update(checks=[{"id": "build", "ok": False, "head": head}], decision={"action": "repair"})
+        self.store.save(job)
+        cache = self.store.dir / "checks" / head / "results.json"
+        cache.parent.mkdir(parents=True)
+        cache.write_text("{}", encoding="utf-8")
+        (cache.parent / "build.log").write_text("log", encoding="utf-8")
+        return job, cache
+
+    def test_recheck_discards_results_and_returns_to_test(self):
+        job, cache = self.recheck_job()
+        self.store.park(job, "author reported done but committed nothing new", "human")
+        code, out = self.cli("recheck", "issue-1")
+        self.assertEqual(code, EXIT_OK, out)
+        self.assertFalse(cache.exists())
+        self.assertTrue((cache.parent / "build.log").exists())
+        job = self.store.load("issue-1")
+        self.assertEqual((job.stage, job.parked, job.repair_round), ("test", None, 2))
+        self.assertNotIn("checks", job.extra)
+        self.assertNotIn("decision", job.extra)
+        log = self.store.log_path.read_text(encoding="utf-8")
+        self.assertIn('"event": "job.recheck"', log)
+        self.assertIn("recheck by operator", log)
+
+    def test_recheck_reset_repairs(self):
+        self.recheck_job()
+        code, out = self.cli("recheck", "issue-1", "--reset-repairs")
+        self.assertEqual(code, EXIT_OK, out)
+        self.assertIn("repair round 2 -> 0", out)
+        self.assertEqual(self.store.load("issue-1").repair_round, 0)
+
+    def test_recheck_refusals(self):
+        self.assertEqual(self.cli("recheck", "nope")[0], EXIT_FAIL)
+        job, cache = self.recheck_job()
+        self.store.begin_intent(job, "publish", {"next": "test"})
+        code, out = self.cli("recheck", "issue-1")
+        self.assertEqual(code, EXIT_FAIL)
+        self.assertIn("pending publish intent", out)
+        self.assertTrue(cache.exists())
+        self.assertEqual(self.store.load("issue-1").stage, "repair")
+        for stage in ("done", "close", "fix"):
+            self.store.save(Job(
+                id="issue-1", item="1", stage=stage, created="t", updated="t", head="b" * 40, change=7))
+            code, out = self.cli("recheck", "issue-1")
+            self.assertEqual(code, EXIT_FAIL, stage)
+            self.assertIn(f"stage {stage}", out)
+        self.store.save(Job(id="issue-1", item="1", stage="gate", created="t",
+                                                             updated="t"))
+        code, out = self.cli("recheck", "issue-1")
+        self.assertEqual(code, EXIT_FAIL)
+        self.assertIn("no published head", out)
 
     def test_status_shows_unreadable(self):
         self.store.ensure()

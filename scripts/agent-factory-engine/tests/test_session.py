@@ -114,6 +114,11 @@ class EnvTests(SessionTestBase):
     def test_scrub_keeps_os_for_msbuild(self):
         self.assertEqual(session.scrub_env({"OS": "Windows_NT", "GH_TOKEN": "x"}), {"OS": "Windows_NT"})
 
+    def test_scrub_keeps_nuget_caches_only(self):
+        src = {"NUGET_PACKAGES": "n", "NUGET_HTTP_CACHE_PATH": "h", "NUGET_PLUGIN_PATHS": "x",
+               "NUGET_CREDENTIALPROVIDER_SESSIONTOKENCACHE_ENABLED": "x"}
+        self.assertEqual(session.scrub_env(src), {"NUGET_PACKAGES": "n", "NUGET_HTTP_CACHE_PATH": "h"})
+
     def test_session_env_sets_empty_gh_config(self):
         env = session.session_env(self.req(), {"GH_TOKEN": "x", "PATH": "p"})
         self.assertNotIn("GH_TOKEN", env)

@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import Callable, TextIO
 
+from . import checks as chk
 from . import config as cfg
 from . import loop
 from .doctor import Host, run_checks
@@ -15,13 +16,18 @@ from .forge import ForgeError
 from .lease import Lease, LeaseHeld
 from .reconcile import make_reconcile
 from .recovery import recover
-from .state import StateError, StateStore, Unreadable
+from .state import TERMINAL, StateError, StateStore, Unreadable
+from .worktree import is_sha
 
 EXIT_OK = 0
 EXIT_FAIL = 1
 EXIT_USAGE = 2
 
 STOP_REASON = "stopped by operator"
+RECHECK_REASON = "recheck by operator"
+RECHECK_STAGE = "test"  # the loop stage that runs the local checks at the job's head
+RECHECK_UNPUBLISHED = ("claim", "fix", "publish")
+RECHECK_CLOSING = ("merge", "close", "release")
 STOP_FILE = "stop"  # in .factory/: `run` stops before its next cycle when this file exists
 DEFAULT_INTERVAL = 300
 
@@ -46,6 +52,10 @@ def _parser() -> argparse.ArgumentParser:
     for name, text in (("stop", "park a job for a person"), ("resume", "unpark a job")):
         sp = sub.add_parser(name, help=text)
         sp.add_argument("job")
+    rc = sub.add_parser("recheck", help="discard check results for the job's current head and re-run checks")
+    rc.add_argument("job")
+    rc.add_argument("--reset-repairs", action="store_true",
+                    help="set the repair round back to 0 (earlier repairs were spent on an environment failure)")
     sub.add_parser("doctor", help="check host and repository prerequisites")
     return p
 
@@ -76,6 +86,8 @@ def main(
         with Lease(store.dir):
             if args.command == "cycle":
                 return _cycle(root, store, out, deps_factory)
+            if args.command == "recheck":
+                return _recheck(store, args.job, args.reset_repairs, out)
             return _set_parked(store, args.job, stop=args.command == "stop", out=out)
     except LeaseHeld as e:
         print(f"error: {e}", file=out)
@@ -200,4 +212,49 @@ def _set_parked(store: StateStore, job_id: str, stop: bool, out: TextIO) -> int:
         return EXIT_OK
     store.unpark(job, "resumed by operator")
     print(f"{job_id} resumed at stage {job.stage}", file=out)
+    return EXIT_OK
+
+
+def _recheck(store: StateStore, job_id: str, reset_repairs: bool, out: TextIO) -> int:
+    try:
+        job = store.load(job_id)
+    except StateError as e:
+        print(f"error: {e}", file=out)
+        return EXIT_FAIL
+    refusal = None
+    if job.intent is not None:
+        refusal = f"has a pending {job.intent.op} intent; let recovery reconcile it first"
+    elif job.stage in TERMINAL or job.stage in RECHECK_CLOSING:
+        refusal = f"is at stage {job.stage}; its change is already being closed out"
+    elif not job.head or job.stage in RECHECK_UNPUBLISHED:
+        refusal = f"is at stage {job.stage} and has no published head to check yet"
+    elif not is_sha(job.head):
+        refusal = f"has a malformed head {job.head!r}"
+    if refusal:
+        print(f"error: {job_id} {refusal}", file=out)
+        return EXIT_FAIL
+    # Remove the cache before the record points back at `test`, so a crash in between cannot reuse stale results.
+    head_dir = store.dir / chk.CHECKS_DIR / job.head.lower()
+    for name in (chk.CACHE_FILE, chk.CACHE_FILE + ".tmp"):
+        try:
+            (head_dir / name).unlink()
+        except FileNotFoundError:
+            pass
+    before, rounds = job.stage, job.repair_round
+    job.extra.pop("checks", None)
+    job.extra.pop("decision", None)
+    job.stage = RECHECK_STAGE
+    job.attempts = 0
+    if reset_repairs:
+        job.repair_round = 0
+    store.log("job.recheck", job=job.id, head=job.head, before=before, reset_repairs=reset_repairs,
+              repair_round_before=rounds)
+    if job.parked is not None:
+        store.unpark(job, RECHECK_REASON)
+    else:
+        store.save(job)
+    if before != RECHECK_STAGE:
+        store.log("job.stage", job=job.id, before=before, after=RECHECK_STAGE)
+    extra = f", repair round {rounds} -> 0" if reset_repairs else ""
+    print(f"{job_id} will re-run checks at {job.head[:12]} (stage {before} -> {RECHECK_STAGE}{extra})", file=out)
     return EXIT_OK
