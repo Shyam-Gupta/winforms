@@ -1888,6 +1888,26 @@ public partial class FormTests
     }
 
     [WinFormsFact]
+    public void Form_ShowDialog_TopMostOwner_DialogIsTopMost()
+    {
+        using Form owner = new() { TopMost = true };
+        using Form form = new();
+        bool dialogTopMost = false;
+
+        form.Shown += (sender, e) =>
+        {
+            dialogTopMost = ((WINDOW_EX_STYLE)PInvokeCore.GetWindowLong(form, WINDOW_LONG_PTR_INDEX.GWL_EXSTYLE)).HasFlag(WINDOW_EX_STYLE.WS_EX_TOPMOST);
+            form.DialogResult = DialogResult.OK;
+        };
+
+        owner.Show();
+        form.ShowDialog(owner);
+
+        Assert.True(dialogTopMost);
+        Assert.False(form.TopMost);
+    }
+
+    [WinFormsFact]
     public void Form_RecreateHandle_ReappliesImmersiveDarkModeTitleBar()
     {
         // Regression for https://github.com/dotnet/winforms/issues/12582

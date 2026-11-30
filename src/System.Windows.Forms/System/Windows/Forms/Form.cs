@@ -5826,6 +5826,17 @@ public partial class Form : ContainerControl
                     // Set the new parent.
                     PInvokeCore.SetWindowLong(this, WINDOW_LONG_PTR_INDEX.GWL_HWNDPARENT, ownerHwnd);
                 }
+
+                // A dialog must not end up behind a topmost owner.
+                if (((WINDOW_EX_STYLE)PInvokeCore.GetWindowLong(ownerHwnd, WINDOW_LONG_PTR_INDEX.GWL_EXSTYLE)).HasFlag(WINDOW_EX_STYLE.WS_EX_TOPMOST)
+                    && !((IWin32Window)this).GetExtendedStyle().HasFlag(WINDOW_EX_STYLE.WS_EX_TOPMOST))
+                {
+                    PInvoke.SetWindowPos(
+                        this,
+                        HWND.HWND_TOPMOST,
+                        0, 0, 0, 0,
+                        SET_WINDOW_POS_FLAGS.SWP_NOMOVE | SET_WINDOW_POS_FLAGS.SWP_NOSIZE | SET_WINDOW_POS_FLAGS.SWP_NOACTIVATE);
+                }
             }
 
             try
