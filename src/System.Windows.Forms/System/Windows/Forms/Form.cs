@@ -5828,7 +5828,7 @@ public partial class Form : ContainerControl
                 }
 
                 // A dialog must not end up behind a topmost owner.
-                if (((WINDOW_EX_STYLE)PInvokeCore.GetWindowLong(ownerHwnd.Handle, WINDOW_LONG_PTR_INDEX.GWL_EXSTYLE)).HasFlag(WINDOW_EX_STYLE.WS_EX_TOPMOST)
+                if (((WINDOW_EX_STYLE)PInvokeCore.GetWindowLong(ownerHwnd, WINDOW_LONG_PTR_INDEX.GWL_EXSTYLE)).HasFlag(WINDOW_EX_STYLE.WS_EX_TOPMOST)
                     && !((IWin32Window)this).GetExtendedStyle().HasFlag(WINDOW_EX_STYLE.WS_EX_TOPMOST))
                 {
                     PInvoke.SetWindowPos(
