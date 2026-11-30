@@ -142,8 +142,9 @@ public unsafe class WebBrowserSiteBase :
         Message msg = Message.Create(pMsg);
         try
         {
-            bool f = Host.PreProcessControlMessage(ref msg) == PreProcessControlState.MessageProcessed;
-            return f ? HRESULT.S_OK : HRESULT.S_FALSE;
+            // PreviewKeyDown was already raised by the message loop before the host was asked to translate
+            // the message, so only run the preprocessing here to avoid raising it a second time.
+            return Host.PreProcessMessage(ref msg) ? HRESULT.S_OK : HRESULT.S_FALSE;
         }
         finally
         {

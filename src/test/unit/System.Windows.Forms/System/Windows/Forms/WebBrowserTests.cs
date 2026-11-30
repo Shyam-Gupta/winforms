@@ -55,6 +55,30 @@ public class WebBrowserTests
     }
 
     [WinFormsFact]
+    public unsafe void WebBrowser_SiteTranslateAccelerator_DoesNotRaisePreviewKeyDown()
+    {
+        using Form form = new();
+        using WebBrowser browser = new() { Dock = DockStyle.Fill };
+        form.Controls.Add(browser);
+        form.Show();
+
+        int previewCount = 0;
+        browser.PreviewKeyDown += (s, e) => previewCount++;
+
+        using var site = ComHelpers.GetComScope<IOleControlSite>(browser.ActiveXSite);
+        MSG msg = new()
+        {
+            hwnd = (HWND)browser.Handle,
+            message = PInvokeCore.WM_SYSKEYDOWN,
+            wParam = (WPARAM)(nuint)Keys.B,
+            lParam = 0
+        };
+
+        site.Value->TranslateAccelerator(&msg, 0);
+        Assert.Equal(0, previewCount);
+    }
+
+    [WinFormsFact]
     public async Task WebBrowser_LocalHtmlView_CloseDestroysWindows()
     {
         for (int iteration = 0; iteration < 3; iteration++)
