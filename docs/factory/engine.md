@@ -55,6 +55,62 @@ and from `engine.toml` on the base branch of the fork remote (F3), and either co
 for the rest of the policy: it uses the lower autonomy level, the smaller limits, the union of human-review paths, and
 the base branch's `[[checks]]`. If the base branch has no `engine.toml`, the gate refuses.
 
+## Checks
+
+Local checks run in the job worktree at the exact published head. The head is verified before and after each one, and
+each result is cached under `.factory/checks/<head>/`, which the worktree cannot reach. Their definitions are read
+from the base commit's `engine.toml` (F3), never from the change. Each timeout is capped at `step_minutes`.
+
+1. **`[[checks]]`** (this repo: `build`, which runs `build.cmd`). These run in order.
+2. **Targeted tests** (check id `tests`). This check runs only when the base `engine.toml` has `[tests]` or
+   `[[test_targets]]`:
+
+   ```toml
+   [tests]
+   require_for = ["src/**/*.cs", "src/**/*.vb"]   # changed code here must map to a target
+   exempt = ["src/test/integration/**"]          # optional: excused from require_for
+
+   [[test_targets]]
+   id = "winforms"
+   paths = ["src/System.Windows.Forms/**", "src/test/unit/System.Windows.Forms/**"]
+   project = "src/test/unit/System.Windows.Forms/System.Windows.Forms.Tests.csproj"
+   timeout = 3600                                 # optional, seconds; capped at step_minutes
+   ```
+
+   **Validation.** Unknown keys, duplicate ids or projects, and empty or absolute globs are errors, as are globs
+   containing `..`. A `project` must be a relative path with forward slashes, without `.` or `..` segments, and must
+   end in `.csproj` or `.vbproj`. When targets are configured, `tests` is a reserved `[[checks]]` id.
+
+   **Selection.** The changed files are `git diff --name-only base...head` (merge-base semantics), computed by the
+   engine in the worktree. They are matched with the same glob rules as `human_review_paths`. Every target with at
+   least one matching file is selected, in config order.
+
+   **Running.** Each selected project runs whole, not per class, as
+   `.dotnet\dotnet.exe test --project <project> --no-build`, with these settings:
+   - the working directory is the worktree;
+   - the environment is scrubbed, with `DOTNET_ROOT` and the front of `PATH` set to the worktree's `.dotnet`;
+   - each project's log is written to `.factory/checks/<head>/tests-<id>.log`.
+
+   `--project` is used because `global.json` selects Microsoft.Testing.Platform, and in that mode `dotnet test` takes
+   the project through `--project`.
+
+   **Outcomes:**
+   - No target is selected (for example, a docs-only change): the check passes with "no targeted tests selected".
+   - A `require_for` file that is not exempt matches no target: the check fails with "no test target for …".
+   - A mapped project is missing at head, resolves outside the worktree, or `.dotnet\dotnet.exe` is missing: the
+     check fails with that reason.
+   - Any project fails or times out: the check fails, the reason lists the projects, and a bounded excerpt of the
+     failure lines goes into the repair prompt.
+   - Every project passes: the check passes with "passed: <projects>".
+   - An earlier check (the build) did not pass: the tests are not run, and the check reports "not run" (blocked).
+     This counts as a failure, so the gate repairs or holds rather than waiting.
+
+   **Caching.** A result is cached per head and selected project set, so a different selection at the same head
+   reruns.
+
+Failed checks feed the repair prompt, including the test excerpt. The gate summary comment lists each check, and for
+`tests` it also gives the reason (which projects passed, or "no targeted tests selected").
+
 ## Publishing
 
 The engine pushes only `factory/<job>` branches, and only to `[forge] remote` (default `fork`). Before every push it
@@ -108,3 +164,13 @@ checks that the remote's fetch and push URLs normalize to `[forge] url`, and ref
 - If the engine crashes after a publish lands but before the intent clears, recovery advances the job from the forge's
   view. The next cycle then fills in the published head and change number again.
 - Intake order is whatever order the forge's item listing returns.
+- Targeted-test selection only matches paths. There is no project dependency graph, so a change to
+  `System.Private.Windows.Core` runs the Core tests but not the WinForms tests that consume it. Test projects run
+  whole: there is no per-class filtering, and there is no `max_projects` cap.
+- Only the test *selection* is trusted. `build.cmd`, the restored `.dotnet` SDK, MSBuild files and the test code all
+  come from the head under test. This is why `eng/**`, `**/*.props`, `**/*.targets`, `**/*.csproj`, `global.json`,
+  `scripts/agent-factory*/**` and `.agent-factory/**` are built-in F4 human-review paths: a change that edits them
+  cannot pass the gate unattended. This repo's `engine.toml` adds `**/*.vbproj`, `**/*.cmd`, `**/*.ps1` and `**/*.sh`
+  (including `build.cmd`) through `human_review_paths`. They are not on the built-in list.
+- The checks diff against the job's recorded base (local git), while the gate's F4 path check uses the forge's
+  changed-files list. Both use merge-base semantics, but they are separate sources.

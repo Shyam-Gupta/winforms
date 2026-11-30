@@ -24,6 +24,11 @@ ROLES = ("author", "reviewer")
 CHECK_KEYS = ("id", "run", "timeout")
 CHECK_DEFAULT_TIMEOUT = 3600
 _CHECK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+TESTS_CHECK_ID = "tests"  # the targeted-tests check's id in results; no [[checks]] entry may use it
+TESTS_KEYS = ("require_for", "exempt")
+TEST_TARGET_KEYS = ("id", "paths", "project", "timeout")
+TEST_PROJECT_SUFFIXES = (".csproj", ".vbproj")
+_PROJECT_SEGMENT = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9 ._+()-]*$")
 
 # F4: always held for a person at every autonomy level. Config may add, never remove.
 BUILTIN_HUMAN_REVIEW_PATHS: tuple[str, ...] = (
@@ -143,6 +148,25 @@ class CheckDef:
 
 
 @dataclass(frozen=True)
+class TestTargetDef:
+    """One `[[test_targets]]` entry: a test project to run when a changed file matches one of `paths`."""
+
+    id: str
+    paths: tuple[str, ...]
+    project: str  # repository-relative, forward slashes, ends in .csproj or .vbproj
+    timeout: int = CHECK_DEFAULT_TIMEOUT
+
+
+@dataclass(frozen=True)
+class TestsDef:
+    """`[tests]` plus `[[test_targets]]`: which test projects the targeted-tests check runs for a change."""
+
+    targets: tuple[TestTargetDef, ...] = ()
+    require_for: tuple[str, ...] = ()  # a changed file matching these (and not `exempt`) must map to a target
+    exempt: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class EngineConfig:
     forge: ForgeConfig
     autonomy: AutonomyConfig
@@ -150,6 +174,7 @@ class EngineConfig:
     roles: dict[str, RoleConfig]
     guardrails: GuardrailsConfig
     checks: tuple[CheckDef, ...] = ()  # empty: the default build check
+    tests: TestsDef | None = None  # None: no targeted-tests check
     paused: bool = False
     halt: bool = False
     source: str = ""
@@ -181,7 +206,8 @@ def loads(text: str, source: str = "engine.toml") -> EngineConfig:
 
 def parse(data: dict[str, Any], source: str = "engine.toml") -> EngineConfig:
     t = _Table(data, source)
-    t.allow_keys("schema", "paused", "halt", "forge", "autonomy", "limits", "roles", "guardrails", "checks")
+    t.allow_keys("schema", "paused", "halt", "forge", "autonomy", "limits", "roles", "guardrails", "checks", "tests",
+                 "test_targets")
     schema = t.int("schema", None)
     if schema != SCHEMA:
         raise ConfigError(f"{source}: schema must be {SCHEMA}, got {schema!r}")
@@ -242,13 +268,17 @@ def parse(data: dict[str, Any], source: str = "engine.toml") -> EngineConfig:
         low_risk_max_lines=g.int("low_risk_max_lines", 200, minimum=0),
     )
 
+    checks = parse_checks(data.get("checks", _MISSING), source)
+    tests = parse_tests(data.get("tests", _MISSING), data.get("test_targets", _MISSING), source)
+    check_tests_id(checks, tests, source)
     return EngineConfig(
         forge=forge,
         autonomy=autonomy,
         limits=limits,
         roles=roles,
         guardrails=guardrails,
-        checks=parse_checks(data.get("checks", _MISSING), source),
+        checks=checks,
+        tests=tests,
         paused=t.bool("paused", False),
         halt=t.bool("halt", False),
         source=source,
@@ -283,6 +313,107 @@ def parse_checks(raw: Any, source: str = "engine.toml") -> tuple[CheckDef, ...]:
             raise ConfigError(f"{where}[{i}].timeout must be an integer >= 1")
         out.append(CheckDef(cid, tuple(argv), timeout))
     return tuple(out)
+
+
+def project_path_error(project: Any) -> str | None:
+    """Why `project` is not a safe repository-relative .csproj/.vbproj path, or None when it is.
+
+    Forward slashes only, no drive, no leading slash, no `.`/`..` or empty segments, no segment that could be read
+    as an option. Symlinks are checked against the worktree when the check runs.
+    """
+    if not isinstance(project, str) or not project:
+        return "must be a non-empty string"
+    if "\\" in project:
+        return "must use forward slashes"
+    if project.startswith("/") or re.match(r"^[A-Za-z]:", project):
+        return "must be relative to the repository root"
+    segments = project.split("/")
+    for s in segments:
+        if s in ("", ".", ".."):
+            return "must not contain empty, '.' or '..' segments"
+        if not _PROJECT_SEGMENT.match(s):
+            return f"segment {s!r} has unsupported characters"
+    if not project.lower().endswith(TEST_PROJECT_SUFFIXES):
+        return f"must end in {' or '.join(TEST_PROJECT_SUFFIXES)}"
+    return None
+
+
+def _glob_error(pattern: str) -> str | None:
+    p = pattern.replace("\\", "/")
+    if p.startswith("/") or re.match(r"^[A-Za-z]:", p):
+        return "must be relative to the repository root"
+    if ".." in p.split("/"):
+        return "must not contain '..'"
+    return None
+
+
+def _globs(raw: Any, where: str, required: bool) -> tuple[str, ...]:
+    if raw is _MISSING:
+        if required:
+            raise ConfigError(f"{where} is required")
+        return ()
+    if not isinstance(raw, list) or (required and not raw) or not all(isinstance(v, str) and v.strip() for v in raw):
+        raise ConfigError(f"{where} must be a {'non-empty ' if required else ''}list of non-empty strings")
+    for v in raw:
+        err = _glob_error(v)
+        if err:
+            raise ConfigError(f"{where}: pattern {v!r} {err}")
+    return tuple(raw)
+
+
+def parse_tests(tests_raw: Any, targets_raw: Any, source: str = "engine.toml") -> TestsDef | None:
+    """Validate `[tests]` and `[[test_targets]]`. Both absent is None (no targeted-tests check).
+
+    `checks.trusted_tests` uses this same validator on the base commit's file (F3). None counts as absent.
+    """
+    tests_raw = _MISSING if tests_raw is None else tests_raw
+    targets_raw = _MISSING if targets_raw is None else targets_raw
+    if tests_raw is _MISSING and targets_raw is _MISSING:
+        return None
+    require_for: tuple[str, ...] = ()
+    exempt: tuple[str, ...] = ()
+    if tests_raw is not _MISSING:
+        if not isinstance(tests_raw, dict):
+            raise ConfigError(f"{source}: tests must be a table")
+        unknown = sorted(set(tests_raw) - set(TESTS_KEYS))
+        if unknown:
+            raise ConfigError(f"{source}: unknown key(s) in [tests]: {', '.join(unknown)} "
+                              f"(allowed: {', '.join(TESTS_KEYS)})")
+        require_for = _globs(tests_raw.get("require_for", _MISSING), f"{source}: tests.require_for", False)
+        exempt = _globs(tests_raw.get("exempt", _MISSING), f"{source}: tests.exempt", False)
+    targets: list[TestTargetDef] = []
+    if targets_raw is not _MISSING:
+        where = f"{source}: test_targets"
+        if not isinstance(targets_raw, list) or not targets_raw:
+            raise ConfigError(f"{where} must be a non-empty array of tables ([[test_targets]])")
+        for i, entry in enumerate(targets_raw):
+            if not isinstance(entry, dict):
+                raise ConfigError(f"{where}[{i}] must be a table")
+            unknown = sorted(set(entry) - set(TEST_TARGET_KEYS))
+            if unknown:
+                raise ConfigError(f"{where}[{i}]: unknown key(s) {', '.join(unknown)} "
+                                  f"(allowed: {', '.join(TEST_TARGET_KEYS)})")
+            tid, project = entry.get("id"), entry.get("project")
+            timeout = entry.get("timeout", CHECK_DEFAULT_TIMEOUT)
+            if not isinstance(tid, str) or not _CHECK_ID.match(tid):
+                raise ConfigError(f"{where}[{i}].id must match {_CHECK_ID.pattern}")
+            if tid in {t.id for t in targets}:
+                raise ConfigError(f"{where}: duplicate id {tid!r}")
+            paths = _globs(entry.get("paths", _MISSING), f"{where}[{i}].paths", True)
+            err = project_path_error(project)
+            if err:
+                raise ConfigError(f"{where}[{i}].project {project!r} {err}")
+            if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 1:
+                raise ConfigError(f"{where}[{i}].timeout must be an integer >= 1")
+            if project.lower() in {t.project.lower() for t in targets}:
+                raise ConfigError(f"{where}[{i}].project {project!r} is already mapped by another target")
+            targets.append(TestTargetDef(tid, paths, project, timeout))
+    return TestsDef(tuple(targets), require_for, exempt)
+
+
+def check_tests_id(checks: tuple[CheckDef, ...], tests: TestsDef | None, source: str) -> None:
+    if tests is not None and any(c.id == TESTS_CHECK_ID for c in checks):
+        raise ConfigError(f"{source}: checks: id {TESTS_CHECK_ID!r} is reserved for the targeted-tests check")
 
 
 def _extend(base: tuple[str, ...], extra: tuple[str, ...]) -> tuple[str, ...]:

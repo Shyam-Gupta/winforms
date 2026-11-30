@@ -18,7 +18,7 @@ ready_label = "factory-ready"
 hold_label = "factory-hold"  # intake skips items carrying this label
 
 [limits]
-max_jobs = 1
+max_jobs = 5
 repair_rounds = 2
 step_minutes = 120   # cap on any one session or check
 retry_minutes = 10   # first backoff after a retryable failure; doubles per attempt
@@ -26,18 +26,18 @@ max_attempts = 5     # retryable failures in a row before a job waits for a pers
 
 [roles.author]
 model = "claude-sonnet-5.5"
-credits = 20000
+credits = 500
 continues = 20
 minutes = 120
 
 [roles.reviewer]
 model = "gpt-6.1-sol"         # different family from the author (F2)
-credits = 10000
+credits = 500
 continues = 10
 minutes = 60
 
 [guardrails]
-human_review_paths = []
+human_review_paths = ["**/*.vbproj", "**/*.cmd", "**/*.ps1", "**/*.sh"]  # build scripts and project files run as trusted code in checks
 low_risk_max_files = 5
 low_risk_max_lines = 200
 
@@ -46,3 +46,82 @@ low_risk_max_lines = 200
 id = "build"
 run = ["cmd", "/c", "build.cmd"]
 timeout = 3600
+
+# Targeted tests (check id "tests"), run after the checks above pass, at the same head. Also read from the base
+# commit (F3). A target runs when any changed file (git diff base...head) matches its paths; each project runs
+# whole as `.dotnet\dotnet.exe test --project <project> --no-build` from the worktree. A changed file matching
+# require_for that no target covers (and that is not exempt) fails the check. Integration and UI-automation test
+# projects are deliberately not mapped: they open windows.
+[tests]
+require_for = ["src/**/*.cs", "src/**/*.vb"]
+exempt = ["src/test/integration/**", "src/test/unit/.NET Framework/**", "src/test/unit/accessibility/**"]
+
+[[test_targets]]
+id = "winforms"
+paths = ["src/System.Windows.Forms/**", "src/test/unit/System.Windows.Forms/**", "src/test/util/System.Windows.Forms/**"]
+project = "src/test/unit/System.Windows.Forms/System.Windows.Forms.Tests.csproj"
+
+[[test_targets]]
+id = "primitives"
+paths = ["src/System.Windows.Forms.Primitives/**"]
+project = "src/System.Windows.Forms.Primitives/tests/UnitTests/System.Windows.Forms.Primitives.Tests.csproj"
+
+[[test_targets]]
+id = "primitives-testutilities"
+paths = ["src/System.Windows.Forms.Primitives/tests/TestUtilities/**", "src/System.Windows.Forms.Primitives/tests/TestUtilities.Tests/**"]
+project = "src/System.Windows.Forms.Primitives/tests/TestUtilities.Tests/System.Windows.Forms.Primitives.TestUtilities.Tests.csproj"
+
+[[test_targets]]
+id = "design"
+paths = ["src/System.Windows.Forms.Design/**", "src/System.Design/**"]
+project = "src/System.Windows.Forms.Design/tests/UnitTests/System.Windows.Forms.Design.Tests.csproj"
+
+[[test_targets]]
+id = "drawing"
+paths = ["src/System.Drawing.Common/**", "src/System.Private.Windows.GdiPlus/**"]
+project = "src/System.Drawing.Common/tests/System.Drawing.Common.Tests.csproj"
+
+[[test_targets]]
+id = "core"
+paths = ["src/System.Private.Windows.Core/**", "src/Common/**"]
+project = "src/System.Private.Windows.Core/tests/System.Private.Windows.Core.Tests/System.Private.Windows.Core.Tests.csproj"
+
+[[test_targets]]
+id = "core-binaryformat"
+paths = ["src/System.Private.Windows.Core/**"]
+project = "src/System.Private.Windows.Core/tests/BinaryFormatTests/BinaryFormatTests.csproj"
+
+[[test_targets]]
+id = "vb"
+paths = ["src/Microsoft.VisualBasic/**"]
+project = "src/Microsoft.VisualBasic/tests/UnitTests/Microsoft.VisualBasic.Tests.csproj"
+
+[[test_targets]]
+id = "vb-forms"
+paths = ["src/Microsoft.VisualBasic.Forms/**"]
+project = "src/Microsoft.VisualBasic.Forms/tests/UnitTests/Microsoft.VisualBasic.Forms.Tests.vbproj"
+
+[[test_targets]]
+id = "analyzers"
+paths = ["src/System.Windows.Forms.Analyzers/**"]
+project = "src/System.Windows.Forms.Analyzers/tests/UnitTests/System.Windows.Forms.Analyzers.Tests.csproj"
+
+[[test_targets]]
+id = "analyzers-cs"
+paths = ["src/System.Windows.Forms.Analyzers.CSharp/**", "src/System.Windows.Forms.Analyzers.CodeFixes.CSharp/**"]
+project = "src/System.Windows.Forms.Analyzers.CSharp/tests/UnitTests/System.Windows.Forms.Analyzers.CSharp.Tests.csproj"
+
+[[test_targets]]
+id = "analyzers-vb"
+paths = ["src/System.Windows.Forms.Analyzers.VisualBasic/**", "src/System.Windows.Forms.Analyzers.CodeFixes.VisualBasic/**"]
+project = "src/System.Windows.Forms.Analyzers.VisualBasic/tests/UnitTests/System.Windows.Forms.Analyzers.VisualBasic.Tests/System.Windows.Forms.Analyzers.VisualBasic.Tests.vbproj"
+
+[[test_targets]]
+id = "source-generators"
+paths = ["src/System.Windows.Forms.PrivateSourceGenerators/**"]
+project = "src/System.Windows.Forms.PrivateSourceGenerators/tests/UnitTests/System.Windows.Forms.PrivateSourceGenerators.Tests.csproj"
+
+[[test_targets]]
+id = "polyfills"
+paths = ["src/Microsoft.Private.Windows.Polyfills/**", "src/test/unit/Microsoft.Private.Windows.Polyfills/**"]
+project = "src/test/unit/Microsoft.Private.Windows.Polyfills/Microsoft.Private.Windows.Polyfills.Tests.csproj"

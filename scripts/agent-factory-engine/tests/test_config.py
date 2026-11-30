@@ -132,6 +132,45 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(c.autonomy.level, "propose")
         self.assertFalse(c.autonomy.may_merge)
         self.assertIsNone(c.forge.write_refusal())
+        self.assertIsNotNone(c.tests)
+        for t in c.tests.targets:
+            self.assertTrue((REPO / t.project).is_file(), t.project)
+            self.assertNotIn("integration", t.project.lower())
+
+    def test_tests_schema(self):
+        self.assertIsNone(parse().tests)
+        target = {"id": "wf", "paths": ["src/a/**"], "project": "src/t/A.Tests.csproj"}
+        c = parse(tests={"require_for": ["src/**/*.cs"], "exempt": ["src/x/**"]},
+                  test_targets=[target, {**target, "id": "vb", "project": "src/v/B.vbproj", "timeout": 60}])
+        self.assertEqual(c.tests.require_for, ("src/**/*.cs",))
+        self.assertEqual(c.tests.exempt, ("src/x/**",))
+        self.assertEqual([(t.id, t.project, t.timeout) for t in c.tests.targets],
+                         [("wf", "src/t/A.Tests.csproj", 3600), ("vb", "src/v/B.vbproj", 60)])
+        self.assertEqual(parse(test_targets=[target]).tests.require_for, ())
+
+    def test_tests_schema_errors(self):
+        target = {"id": "wf", "paths": ["src/a/**"], "project": "src/t/A.Tests.csproj"}
+        bad_targets = [
+            {**target, "extra": 1}, {**target, "paths": []}, {**target, "paths": ["/abs/**"]},
+            {**target, "paths": ["src/../x"]}, {**target, "timeout": 0}, {**target, "id": "a b"},
+            {k: v for k, v in target.items() if k != "project"},
+        ]
+        for project in ("../x/A.csproj", "src/../A.csproj", "C:/A.csproj", "/src/A.csproj", "src\\A.csproj",
+                        "src/A.sln", "src//A.csproj", "src/./A.csproj", "-x/A.csproj", "", 3):
+            bad_targets.append({**target, "project": project})
+        for t in bad_targets:
+            with self.assertRaises(cfg.ConfigError, msg=repr(t)):
+                parse(test_targets=[t])
+        for raw in ({"require_for": ["src/**"], "max": 1}, {"require_for": "src/**"}, {"exempt": ["../x"]}):
+            with self.assertRaises(cfg.ConfigError, msg=repr(raw)):
+                parse(tests=raw, test_targets=[target])
+        with self.assertRaisesRegex(cfg.ConfigError, "duplicate"):
+            parse(test_targets=[target, {**target, "project": "src/t/B.csproj"}])
+        with self.assertRaisesRegex(cfg.ConfigError, "already mapped"):
+            parse(test_targets=[target, {**target, "id": "other", "project": "SRC/t/a.tests.csproj"}])
+        with self.assertRaisesRegex(cfg.ConfigError, "reserved"):
+            parse(checks=[{"id": "tests", "run": ["x"]}], test_targets=[target])
+        parse(checks=[{"id": "tests", "run": ["x"]}])
 
     def test_load_errors(self):
         with tempfile.TemporaryDirectory() as d:

@@ -4,6 +4,7 @@ sessions and checks. No network."""
 import datetime as dt
 import io
 import json
+import os
 import subprocess
 import tempfile
 import time
@@ -160,6 +161,7 @@ class LoopTests(unittest.TestCase):
         self.forge = GitFakeForge(self.root)
         self.runner = ScriptedRunner([])
         self.check_codes = []
+        self.test_codes, self.test_runs = [], []
         self.crash_at = None
         self.crash_points = set()
         self.policy = None
@@ -185,6 +187,12 @@ class LoopTests(unittest.TestCase):
         git(self.root, "push", "-q", "fork", "main")
 
     def check(self, argv, cwd, env, stdout=None, **kw):
+        if "--project" in argv:
+            self.test_runs.append(argv)
+            code = self.test_codes.pop(0) if self.test_codes else 0
+            if code:
+                stdout.write(b"  Failed Fix.Tests.Value [1 ms]\n  Assert.Equal() Failure: expected 1")
+            return session._FakeProc(code, False)
         code = self.check_codes.pop(0) if self.check_codes else 0
         return session._FakeProc(code, False)
 
@@ -278,6 +286,29 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(j.parked.kind, "human")
         self.assertIn("repair limit", j.parked.reason)
         self.assertNotIn("mark_ready", self.forge.ops())
+
+    def test_failing_targeted_tests_drive_repair(self):
+        (self.root / ".dotnet").mkdir()
+        (self.root / ".dotnet" / "dotnet.exe").write_bytes(b"")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "Fix.Tests.csproj").write_text("<Project />\n", encoding="utf-8")
+        git(self.root, "add", "-A")
+        self.commit_base_toml(toml() + '[tests]\nrequire_for = ["src/**"]\n[[test_targets]]\nid = "fix"\n'
+                              'paths = ["src/**", "tests/**"]\nproject = "tests/Fix.Tests.csproj"\n')
+        ref = self.forge.add_item("x", labels=("factory-ready",))
+        self.test_codes = [1]
+        self.runner.steps += [author(), author(content="fixed better\n"), reviewer()]
+        j = self.run_until("waiting", ref)
+        self.assertEqual(j.repair_round, 1)
+        self.assertEqual(len(self.test_runs), 2)
+        self.assertEqual(self.test_runs[0][1:], ["test", "--project", os.path.join("tests", "Fix.Tests.csproj"),
+                                                 "--no-build"])
+        repair_prompt = " ".join(self.runner.calls[1]["argv"])
+        self.assertIn("Check tests failed", repair_prompt)
+        self.assertIn("Fix.Tests.csproj (exit code 1)", repair_prompt)
+        self.assertIn("Assert.Equal() Failure: expected 1", repair_prompt)
+        comment = self.forge.comments(str(j.change))[0].body
+        self.assertIn("tests passed (passed: Fix.Tests.csproj)", comment)
 
     def test_needs_human_review_holds(self):
         ref = self.forge.add_item("x", labels=("factory-ready",))

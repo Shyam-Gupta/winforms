@@ -32,6 +32,10 @@ claim → fix → publish → test → gate ⇄ review/repair → propose → re
 Every forge write is journaled (intent → write → clear). The engine pushes only `factory/<job>` branches, and only to
 `[forge] remote` after checking that its push URL is `[forge] url`. It never merges at `propose`: it marks the PR ready
 and posts a gate summary, and a person merges. Local checks come from `[[checks]]` in the base branch's engine.toml.
+After they pass, the targeted-tests check (`[tests]` and `[[test_targets]]`, also read from the base branch) runs
+whole test projects, chosen by mapping the job's changed files to projects, with
+`.dotnet\dotnet.exe test --project <p> --no-build`. A changed `require_for` file that no target covers fails the
+check. See [docs/factory/engine.md](../../docs/factory/engine.md#checks).
 
 Exit codes: `0` ok, `1` failure (doctor check failed, lease held, unknown job, a job error in the cycle, base branch
 unreadable), `2` usage or config error (including a forge URL that is not allowed).

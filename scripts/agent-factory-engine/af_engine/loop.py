@@ -142,6 +142,7 @@ class Policy:
     source: str  # "base" when the base commit carries engine.toml, else "local" (the gate then refuses)
     config: cfg.EngineConfig
     specs: tuple[chk.CheckSpec, ...]
+    tests: chk.TestsSpec | None = None  # targeted tests mapping from the base commit (F3); None means no tests check
 
     @property
     def observe(self) -> bool:
@@ -179,13 +180,16 @@ def load_policy(root: Path, local: cfg.EngineConfig, git: GitRunner, expected_ur
         text = show(root, base_sha)
         base = cfg.loads(text, f"{chk.ENGINE_TOML}@{base_sha[:12]}") if text is not None else None
         specs = chk.trusted_specs(root, base_sha, loader=show)
+        tests = chk.trusted_tests(root, base_sha, loader=show)
     except (WorktreeError, cfg.ConfigError, chk.ChecksError) as e:
         raise LoopError(f"base branch policy is invalid: {e}") from None
     step = local.limits.step_minutes * 60
     specs = tuple(replace(s, timeout=min(s.timeout, step)) for s in specs)
+    if tests is not None:
+        tests = replace(tests, targets=tuple(replace(t, timeout=min(t.timeout, step)) for t in tests.targets))
     if base is None:
         return Policy(base_sha, local.autonomy.level, local.autonomy.merge_strategy, local.paused, local.halt,
-                      "local", local, specs)
+                      "local", local, specs, tests)
     level = min(local.autonomy.level, base.autonomy.level, key=cfg.LEVELS.index)
     strategy = "direct" if "propose-only" not in (local.autonomy.merge_strategy, base.autonomy.merge_strategy) \
         else "propose-only"
@@ -197,7 +201,7 @@ def load_policy(root: Path, local: cfg.EngineConfig, git: GitRunner, expected_ur
                      repair_rounds=min(local.limits.repair_rounds, base.limits.repair_rounds))
     effective = replace(local, guardrails=guard, limits=limits)
     return Policy(base_sha, level, strategy, local.paused or base.paused, local.halt or base.halt, "base",
-                  effective, specs)
+                  effective, specs, tests)
 
 
 def role_settings(c: cfg.EngineConfig, role: str) -> session.RoleSettings:
@@ -519,10 +523,21 @@ class _Cycle:
         if wt.head(path, self.deps.git) != job.head:
             self.hold(job, f"worktree head is not the published head {job.head}")
             return
+        env = dict(self.deps.env_source) if self.deps.env_source is not None else None
         results = chk.run_checks(path, job.head, self.policy.specs, runner=self.deps.check_runner,
                                  clock=self.deps.monotonic, state_dir=self.store.dir, sleep=self.deps.sleep,
-                                 env_source=dict(self.deps.env_source) if self.deps.env_source is not None else None)
-        job.extra["checks"] = [{"id": r.id, "ok": r.ok, "head": r.head, "reason": r.reason} for r in results]
+                                 env_source=env)
+        if self.policy.tests is not None:
+            try:
+                files = chk.changed_files(path, job.extra["base"], job.head, self.deps.git)
+            except chk.ChecksError as e:
+                self.retry(job, f"targeted tests: {e}")
+                return
+            results.append(chk.run_tests(path, job.head, self.policy.tests, files, results,
+                                         runner=self.deps.check_runner, clock=self.deps.monotonic,
+                                         state_dir=self.store.dir, sleep=self.deps.sleep, env_source=env))
+        job.extra["checks"] = [{"id": r.id, "ok": r.ok, "head": r.head, "reason": r.reason, "details": r.details,
+                                "blocked": r.blocked} for r in results]
         self.advance(job, "gate")
         failed = [r.id for r in results if not r.ok]
         self.say(job, f"checks at {job.head[:12]}: {'failed ' + ', '.join(failed) if failed else 'passed'} -> gate")
@@ -632,8 +647,12 @@ class _Cycle:
         decision = job.extra.get("decision", {})
         lines.append(f"Gate: {decision.get('reason', '')}")
         for c in job.extra.get("checks", []):
-            if not c.get("ok"):
-                lines.append(f"Check {c['id']} failed at {c['head']}: {c.get('reason', '')}")
+            if c.get("ok"):
+                continue
+            verb = "not run" if c.get("blocked") else "failed"
+            lines.append(f"Check {c['id']} {verb} at {c['head']}: {c.get('reason', '')}")
+            if c.get("details"):
+                lines.append(c["details"])
         rv = job.extra.get("review")
         if rv and rv.get("verdict") == "request-changes":
             for f in rv.get("findings", []):
@@ -652,7 +671,9 @@ class _Cycle:
 
     def summary(self, job: Job, op_id: str) -> str:
         d = job.extra.get("decision", {})
-        checks = ", ".join(f"{c['id']} {'passed' if c['ok'] else 'FAILED'}" for c in job.extra.get("checks", []))
+        checks = ", ".join(f"{c['id']} {'passed' if c['ok'] else 'FAILED'}"
+                           + (f" ({c['reason']})" if c.get("reason") and c["id"] == chk.TESTS_ID else "")
+                           for c in job.extra.get("checks", []))
         rv = job.extra.get("review", {})
         sessions = job.extra.get("sessions", [])
         credits = sum(s["credits"] for s in sessions if s.get("credits") is not None)
