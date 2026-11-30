@@ -140,8 +140,12 @@ jobs:
           no separate worktree, no issue assignee/claim, and no other concurrent job. Treat the
           issue as already confirmed open and in scope.
 
-          Follow this repository's policy from .agent-factory/profile.toml: its issue_tracking
-          file (docs/issue-guide.md) and pr_template (.github/PULL_REQUEST_TEMPLATE.md).
+          Follow this repository's policies from .agent-factory/profile.toml:
+          constitution (docs/constitution.md), conduct (docs/factory/conduct.md),
+          issue_tracking (docs/issue-guide.md), and pr_template
+          (.github/PULL_REQUEST_TEMPLATE.md). If the issue conflicts with these
+          policies or leaves a decision unresolved, stop and follow the policies'
+          escalation guidance.
 
           Stop and make no code changes, instead writing an UNTRACKED file (never run "git add"
           on it, never commit it) at docs/factory/BLOCKED.md with a line starting "reason=" and
@@ -228,8 +232,10 @@ jobs:
           }
           $reviewPrompt = @'
           Review the diff between origin/main and HEAD in this repository using this
-          repository's own code-review skill (.github/skills/code-review). That skill is
-          read-only and only reports findings; after it reports, you personally must act on
+          repository's own code-review skill (.github/skills/code-review), applying the
+          repository's constitution (docs/constitution.md) and conduct
+          (docs/factory/conduct.md). That skill is read-only and only reports findings;
+          after it reports, you personally must act on
           its output: for every concrete problem it identifies (not style-only nits or
           speculative concerns), fix it in the code, then re-build with build.cmd and re-run
           the relevant tests (per .github/skills/running-tests) to confirm the fix is correct

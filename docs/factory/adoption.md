@@ -15,6 +15,7 @@ Phases P2–P4) and is not published as a reusable package yet.
 |---|---|
 | `.agent-factory/profile.toml` | This repository's policy: preset, budgets, check modes, policy file paths. Schema defined by the vendored `agent_factory.profile` module. |
 | `.agent-factory/harness.lock` | Pins the exact agent-factory commit these files were copied from, with a sha256 digest over them (same approach as Firefly's `.agent-factory/harness.lock`). |
+| `docs/constitution.md` and `docs/factory/conduct.md` | Agent contribution principles and operational conduct, referenced by the profile; they guide behavior but are not enforced by an automation engine. |
 | `scripts/agent-factory/agent_factory/` | Vendored copy of `profile.py`, `roles.py`, `janitor.py`, `__init__.py` and the `plugin/` directory (the built-in roles' Copilot CLI skills: `fix-issue`, `ship-it`, `code-review`, `patrol`, `scout`, `factory-coordination`, `work-queue`, `overcooked-kitchen`). Copied verbatim; do not hand-edit — re-vendor and update the lock instead. |
 
 ## Why vendored instead of `pip install`
@@ -53,10 +54,9 @@ same rather than wait for a feed.
   this repository currently starts, reviews or merges a change on its own.
   `budgets` in the profile are set conservatively (`max_jobs = 1`) for when
   that changes, not because anything enforces them today.
-- `policies.constitution` and `policies.conduct` are left unset: this
-  repository has no `docs/constitution.md` or equivalent "what an agent may
-  and may not do" document yet. Add one and point the profile at it before
-  relying on any future automation.
+- The constitution and conduct documents are descriptive policy inputs only:
+  no claim/queue/merge engine currently enforces them. Any future automation
+  must be verified to load and honor these policies before being relied on.
 - No merge policy, sensitive-path list or placement file
   (`.github/factory-merge-policy.json` / `factory-placement.json` in
   Firefly) has been added, because nothing yet reads one.

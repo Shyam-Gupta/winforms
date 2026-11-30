@@ -11,8 +11,8 @@ forge = "github"
 url = "https://github.com/dotnet/winforms"
 
 [policies]
-# No constitution.md or agents.md exist yet; add them and set
-# policies.constitution / policies.conduct once written.
+constitution = "docs/constitution.md"
+conduct = "docs/factory/conduct.md"
 issue_tracking = "docs/issue-guide.md"
 pr_template = ".github/PULL_REQUEST_TEMPLATE.md"
 
