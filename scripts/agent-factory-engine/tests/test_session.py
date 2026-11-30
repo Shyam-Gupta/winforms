@@ -111,6 +111,9 @@ class EnvTests(SessionTestBase):
         env = session.scrub_env(src)
         self.assertEqual(env, {"Path": "p", "SystemRoot": "s", "TEMP": "t", "DOTNET_ROOT": "d", "USERPROFILE": "u"})
 
+    def test_scrub_keeps_os_for_msbuild(self):
+        self.assertEqual(session.scrub_env({"OS": "Windows_NT", "GH_TOKEN": "x"}), {"OS": "Windows_NT"})
+
     def test_session_env_sets_empty_gh_config(self):
         env = session.session_env(self.req(), {"GH_TOKEN": "x", "PATH": "p"})
         self.assertNotIn("GH_TOKEN", env)
