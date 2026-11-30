@@ -1,0 +1,38 @@
+# Engine profile for the claim/review/merge engine (scripts/agent-factory-engine; see
+# docs/factory/engine.md). Read by `python -m af_engine`. Unknown keys are errors.
+# Built-in human-review paths and denied tools can only be extended here, never removed.
+schema = 1
+paused = false   # true: recover and advance existing jobs, admit no new work
+halt = false     # true: kill switch, the engine does nothing
+
+[forge]
+# Writes go only to the fork. https://github.com/dotnet/winforms is always refused.
+url = "https://github.com/Shyam-Gupta/winforms"
+allow = ["https://github.com/Shyam-Gupta/winforms"]
+
+[autonomy]
+level = "propose"            # open and gate changes; a person merges
+merge_strategy = "direct"    # merges are allowed on the fork, but only levels merge-* use it
+ready_label = "factory-ready"
+
+[limits]
+max_jobs = 1
+repair_rounds = 2
+step_minutes = 120
+
+[roles.author]
+model = "claude-sonnet-5.5"
+credits = 20000
+continues = 20
+minutes = 120
+
+[roles.reviewer]
+model = "gpt-6.1-sol"         # different family from the author (F2)
+credits = 10000
+continues = 10
+minutes = 60
+
+[guardrails]
+human_review_paths = []
+low_risk_max_files = 5
+low_risk_max_lines = 200

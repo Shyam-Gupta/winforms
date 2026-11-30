@@ -1,0 +1,296 @@
+"""Strict loader for `.agent-factory/engine.toml`.
+
+Unknown keys and sections are errors, types are checked, and the built-in safety
+lists (human-review paths, denied tools) can only be extended, never shortened.
+"""
+
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+CONFIG_PATH = Path(".agent-factory") / "engine.toml"
+SCHEMA = 1
+
+UPSTREAM_URL = "https://github.com/dotnet/winforms"
+DEFAULT_ALLOW = ("https://github.com/Shyam-Gupta/winforms",)
+
+LEVELS = ("observe", "propose", "merge-low-risk", "merge-within-policy")
+MERGE_STRATEGIES = ("direct", "propose-only")
+ROLES = ("author", "reviewer")
+
+# F4: always held for a person at every autonomy level. Config may add, never remove.
+BUILTIN_HUMAN_REVIEW_PATHS: tuple[str, ...] = (
+    ".agent-factory/**",
+    ".github/**",
+    "eng/**",
+    "azure-pipelines*.yml",
+    "scripts/agent-factory/**",
+    "scripts/agent-factory-engine/**",
+    "docs/constitution.md",
+    "docs/factory/**",
+    "**/PublicAPI.*.txt",
+    "**/*.props",
+    "**/*.targets",
+    "global.json",
+    "NuGet.config",
+    "**/*.csproj",
+)
+
+# Minimum Copilot CLI `--deny-tool` list for every session. Config may add, never remove.
+BUILTIN_DENIED_TOOLS: tuple[str, ...] = (
+    "shell(git push)",
+    "shell(git merge)",
+    "shell(git remote)",
+    "shell(gh)",
+    "shell(az)",
+    "shell(curl)",
+    "shell(wget)",
+    "shell(Invoke-WebRequest)",
+    "shell(Invoke-RestMethod)",
+)
+
+
+class ConfigError(Exception):
+    """The engine config is missing, unreadable or invalid."""
+
+
+def normalize_url(url: str) -> str:
+    """Canonical form used for allowlist comparison."""
+    u = url.strip().rstrip("/")
+    if u.lower().endswith(".git"):
+        u = u[:-4]
+    return u.lower()
+
+
+def write_refusal(url: str, allow: tuple[str, ...]) -> str | None:
+    """Return why writes to `url` are refused, or None when allowed."""
+    norm = normalize_url(url)
+    if norm == normalize_url(UPSTREAM_URL):
+        return f"{url} is the upstream repository; the engine never writes to it"
+    if norm not in {normalize_url(a) for a in allow}:
+        return f"{url} is not in [forge] allow ({', '.join(allow) or 'empty'})"
+    return None
+
+
+@dataclass(frozen=True)
+class ForgeConfig:
+    url: str
+    allow: tuple[str, ...] = DEFAULT_ALLOW
+
+    def write_refusal(self) -> str | None:
+        return write_refusal(self.url, self.allow)
+
+    def assert_write_allowed(self) -> None:
+        reason = self.write_refusal()
+        if reason:
+            raise ConfigError(f"forge writes refused: {reason}")
+
+
+@dataclass(frozen=True)
+class AutonomyConfig:
+    level: str = "observe"
+    merge_strategy: str = "propose-only"
+    ready_label: str = "factory-ready"
+
+    @property
+    def may_merge(self) -> bool:
+        return self.level in ("merge-low-risk", "merge-within-policy") and self.merge_strategy == "direct"
+
+
+@dataclass(frozen=True)
+class LimitsConfig:
+    max_jobs: int = 1
+    repair_rounds: int = 2
+    step_minutes: int = 120
+
+
+@dataclass(frozen=True)
+class RoleConfig:
+    model: str | None = None
+    credits: int = 20000
+    continues: int = 20
+    minutes: int = 60
+    denied_tools: tuple[str, ...] = BUILTIN_DENIED_TOOLS
+
+
+@dataclass(frozen=True)
+class GuardrailsConfig:
+    human_review_paths: tuple[str, ...] = BUILTIN_HUMAN_REVIEW_PATHS
+    low_risk_max_files: int = 5
+    low_risk_max_lines: int = 200
+
+
+@dataclass(frozen=True)
+class EngineConfig:
+    forge: ForgeConfig
+    autonomy: AutonomyConfig
+    limits: LimitsConfig
+    roles: dict[str, RoleConfig]
+    guardrails: GuardrailsConfig
+    paused: bool = False
+    halt: bool = False
+    source: str = ""
+
+
+def load(root: Path) -> EngineConfig:
+    path = Path(root) / CONFIG_PATH
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        raise ConfigError(f"{path}: not found") from None
+    except OSError as e:
+        raise ConfigError(f"{path}: unreadable: {e}") from None
+    try:
+        data = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        raise ConfigError(f"{path}: invalid TOML: {e}") from None
+    return parse(data, str(path))
+
+
+def parse(data: dict[str, Any], source: str = "engine.toml") -> EngineConfig:
+    t = _Table(data, source)
+    t.allow_keys("schema", "paused", "halt", "forge", "autonomy", "limits", "roles", "guardrails")
+    schema = t.int("schema", None)
+    if schema != SCHEMA:
+        raise ConfigError(f"{source}: schema must be {SCHEMA}, got {schema!r}")
+
+    f = t.table("forge", required=True)
+    f.allow_keys("url", "allow")
+    forge = ForgeConfig(url=f.str("url", None), allow=f.str_list("allow", DEFAULT_ALLOW))
+
+    a = t.table("autonomy")
+    a.allow_keys("level", "merge_strategy", "ready_label")
+    autonomy = AutonomyConfig(
+        level=a.choice("level", LEVELS, "observe"),
+        merge_strategy=a.choice("merge_strategy", MERGE_STRATEGIES, "propose-only"),
+        ready_label=a.str("ready_label", "factory-ready"),
+    )
+
+    lim = t.table("limits")
+    lim.allow_keys("max_jobs", "repair_rounds", "step_minutes")
+    limits = LimitsConfig(
+        max_jobs=lim.int("max_jobs", 1, minimum=1),
+        repair_rounds=lim.int("repair_rounds", 2, minimum=0),
+        step_minutes=lim.int("step_minutes", 120, minimum=1),
+    )
+
+    r = t.table("roles")
+    r.allow_keys(*ROLES)
+    roles: dict[str, RoleConfig] = {}
+    for name in ROLES:
+        rt = r.table(name)
+        rt.allow_keys("model", "credits", "continues", "minutes", "denied_tools")
+        roles[name] = RoleConfig(
+            model=rt.str("model", None, required=False),
+            credits=rt.int("credits", 20000, minimum=1),
+            continues=rt.int("continues", 20, minimum=0),
+            minutes=rt.int("minutes", 60, minimum=1),
+            denied_tools=_extend(BUILTIN_DENIED_TOOLS, rt.str_list("denied_tools", ())),
+        )
+    author, reviewer = roles["author"].model, roles["reviewer"].model
+    if author and reviewer and author == reviewer:
+        raise ConfigError(f"{source}: [roles] author and reviewer must use different models (F2), both are {author!r}")
+
+    g = t.table("guardrails")
+    g.allow_keys("human_review_paths", "low_risk_max_files", "low_risk_max_lines")
+    guardrails = GuardrailsConfig(
+        human_review_paths=_extend(BUILTIN_HUMAN_REVIEW_PATHS, g.str_list("human_review_paths", ())),
+        low_risk_max_files=g.int("low_risk_max_files", 5, minimum=0),
+        low_risk_max_lines=g.int("low_risk_max_lines", 200, minimum=0),
+    )
+
+    return EngineConfig(
+        forge=forge,
+        autonomy=autonomy,
+        limits=limits,
+        roles=roles,
+        guardrails=guardrails,
+        paused=t.bool("paused", False),
+        halt=t.bool("halt", False),
+        source=source,
+    )
+
+
+def _extend(base: tuple[str, ...], extra: tuple[str, ...]) -> tuple[str, ...]:
+    return base + tuple(x for x in dict.fromkeys(extra) if x not in base)
+
+
+_MISSING = object()
+
+
+class _Table:
+    """A TOML table with typed, located accessors."""
+
+    def __init__(self, data: Any, source: str, path: str = "") -> None:
+        self.data = data
+        self.source = source
+        self.path = path
+
+    def _name(self, key: str = "") -> str:
+        dotted = f"{self.path}.{key}" if self.path and key else (self.path or key)
+        return f"{self.source}: {dotted}"
+
+    def allow_keys(self, *keys: str) -> None:
+        unknown = sorted(set(self.data) - set(keys))
+        if unknown:
+            where = f"[{self.path}]" if self.path else "top level"
+            raise ConfigError(
+                f"{self.source}: unknown key(s) in {where}: {', '.join(unknown)} (allowed: {', '.join(keys)})"
+            )
+
+    def table(self, key: str, required: bool = False) -> "_Table":
+        value = self.data.get(key, _MISSING)
+        if value is _MISSING:
+            if required:
+                raise ConfigError(f"{self._name(key)} is required")
+            value = {}
+        if not isinstance(value, dict):
+            raise ConfigError(f"{self._name(key)} must be a table")
+        return _Table(value, self.source, f"{self.path}.{key}" if self.path else key)
+
+    def _get(self, key: str, default: Any, required: bool) -> Any:
+        value = self.data.get(key, _MISSING)
+        if value is _MISSING:
+            if default is None and required:
+                raise ConfigError(f"{self._name(key)} is required")
+            return default
+        return value
+
+    def str(self, key: str, default: str | None, required: bool = True) -> Any:
+        value = self._get(key, default, required)
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            raise ConfigError(f"{self._name(key)} must be a non-empty string")
+        return value
+
+    def int(self, key: str, default: int | None, minimum: int | None = None) -> Any:
+        value = self._get(key, default, True)
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigError(f"{self._name(key)} must be an integer")
+        if minimum is not None and value < minimum:
+            raise ConfigError(f"{self._name(key)} must be >= {minimum}, got {value}")
+        return value
+
+    def bool(self, key: str, default: bool) -> bool:
+        value = self._get(key, default, True)
+        if not isinstance(value, bool):
+            raise ConfigError(f"{self._name(key)} must be true or false")
+        return value
+
+    def choice(self, key: str, choices: tuple[str, ...], default: str) -> str:
+        value = self._get(key, default, True)
+        if value not in choices:
+            raise ConfigError(f"{self._name(key)} must be one of {', '.join(choices)}, got {value!r}")
+        return value
+
+    def str_list(self, key: str, default: tuple[str, ...]) -> tuple[str, ...]:
+        value = self._get(key, default, True)
+        if isinstance(value, tuple):
+            return value
+        if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+            raise ConfigError(f"{self._name(key)} must be a list of non-empty strings")
+        return tuple(value)

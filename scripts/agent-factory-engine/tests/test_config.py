@@ -1,0 +1,113 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from af_engine import config as cfg
+
+REPO = Path(__file__).resolve().parents[3]
+
+MINIMAL = {"schema": 1, "forge": {"url": "https://github.com/Shyam-Gupta/winforms"}}
+
+
+def parse(**overrides):
+    data = {**MINIMAL, **overrides}
+    return cfg.parse(data)
+
+
+class ConfigTests(unittest.TestCase):
+    def test_defaults(self):
+        c = parse()
+        self.assertEqual(c.autonomy.level, "observe")
+        self.assertEqual(c.autonomy.merge_strategy, "propose-only")
+        self.assertEqual(c.autonomy.ready_label, "factory-ready")
+        self.assertEqual((c.limits.max_jobs, c.limits.repair_rounds, c.limits.step_minutes), (1, 2, 120))
+        self.assertEqual(c.forge.allow, cfg.DEFAULT_ALLOW)
+        self.assertEqual(c.guardrails.human_review_paths, cfg.BUILTIN_HUMAN_REVIEW_PATHS)
+        self.assertEqual(c.roles["author"].denied_tools, cfg.BUILTIN_DENIED_TOOLS)
+        self.assertFalse(c.paused or c.halt)
+        self.assertFalse(c.autonomy.may_merge)
+        self.assertIsNone(c.forge.write_refusal())
+
+    def test_unknown_keys_are_errors(self):
+        cases = [
+            {"surprise": 1},
+            {"forge": {**MINIMAL["forge"], "token": "x"}},
+            {"autonomy": {"levle": "observe"}},
+            {"roles": {"author": {"modle": "m"}}},
+            {"roles": {"janitor": {}}},
+            {"guardrails": {"remove_paths": [".github/**"]}},
+        ]
+        for extra in cases:
+            with self.subTest(extra=extra), self.assertRaisesRegex(cfg.ConfigError, "unknown key"):
+                parse(**extra)
+
+    def test_types_and_values_checked(self):
+        cases = [
+            {"schema": 2},
+            {"paused": "yes"},
+            {"autonomy": {"level": "yolo"}},
+            {"autonomy": {"merge_strategy": "squash"}},
+            {"limits": {"max_jobs": 0}},
+            {"limits": {"repair_rounds": True}},
+            {"roles": {"author": {"credits": "lots"}}},
+            {"roles": {"author": {"denied_tools": "shell(rm)"}}},
+            {"guardrails": {"human_review_paths": [1]}},
+            {"forge": {"url": ""}},
+            {"forge": "x"},
+        ]
+        for extra in cases:
+            with self.subTest(extra=extra), self.assertRaises(cfg.ConfigError):
+                parse(**extra)
+        with self.assertRaisesRegex(cfg.ConfigError, "forge is required"):
+            cfg.parse({"schema": 1})
+
+    def test_builtin_lists_only_extend(self):
+        c = parse(
+            guardrails={"human_review_paths": ["src/Foo/**", ".github/**"]},
+            roles={"reviewer": {"denied_tools": ["shell(rm)"]}},
+        )
+        paths = c.guardrails.human_review_paths
+        self.assertEqual(paths[: len(cfg.BUILTIN_HUMAN_REVIEW_PATHS)], cfg.BUILTIN_HUMAN_REVIEW_PATHS)
+        self.assertEqual(paths[-1], "src/Foo/**")
+        self.assertEqual(paths.count(".github/**"), 1)
+        self.assertIn("shell(rm)", c.roles["reviewer"].denied_tools)
+        self.assertTrue(set(cfg.BUILTIN_DENIED_TOOLS) <= set(c.roles["reviewer"].denied_tools))
+        # An empty list does not remove the built-ins.
+        self.assertEqual(parse(guardrails={"human_review_paths": []}).guardrails.human_review_paths,
+                         cfg.BUILTIN_HUMAN_REVIEW_PATHS)
+
+    def test_upstream_always_refused(self):
+        for url in ("https://github.com/dotnet/winforms", "https://GitHub.com/dotnet/WinForms.git/"):
+            c = parse(forge={"url": url, "allow": [url, "https://github.com/dotnet/winforms"]})
+            with self.subTest(url=url):
+                self.assertIn("upstream", c.forge.write_refusal())
+                with self.assertRaises(cfg.ConfigError):
+                    c.forge.assert_write_allowed()
+
+    def test_url_outside_allowlist_refused(self):
+        c = parse(forge={"url": "https://github.com/someone/winforms"})
+        self.assertIn("not in [forge] allow", c.forge.write_refusal())
+        self.assertIsNone(parse(forge={"url": "https://github.com/Shyam-Gupta/winforms.git"}).forge.write_refusal())
+
+    def test_same_model_for_both_roles_rejected(self):
+        with self.assertRaisesRegex(cfg.ConfigError, "F2"):
+            parse(roles={"author": {"model": "m"}, "reviewer": {"model": "m"}})
+
+    def test_repo_engine_toml_is_valid(self):
+        c = cfg.load(REPO)
+        self.assertEqual(c.autonomy.level, "propose")
+        self.assertFalse(c.autonomy.may_merge)
+        self.assertIsNone(c.forge.write_refusal())
+
+    def test_load_errors(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaisesRegex(cfg.ConfigError, "not found"):
+                cfg.load(Path(d))
+            (Path(d) / ".agent-factory").mkdir()
+            (Path(d) / cfg.CONFIG_PATH).write_text("schema = = 1", encoding="utf-8")
+            with self.assertRaisesRegex(cfg.ConfigError, "invalid TOML"):
+                cfg.load(Path(d))
+
+
+if __name__ == "__main__":
+    unittest.main()
