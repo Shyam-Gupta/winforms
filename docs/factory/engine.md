@@ -81,12 +81,20 @@ checks that the remote's fetch and push URLs normalize to `[forge] url`, and ref
 |---|---|---|
 | E0 | Package skeleton, CLI (`cycle`, `run`, `status`, `stop`, `resume`, `doctor`), strict `engine.toml`, lock-hash check | Done |
 | E1 | State store under `.factory/`, intent journal, controller lease, startup recovery | Done |
-| E2 | Forge operations on the fork, fake forge with fault injection, conformance suite | Done; live conformance is opt-in (`AF_LIVE=1`) and has not been run here |
+| E2 | Forge operations on the fork, fake forge with fault injection, conformance suite | Done; live conformance is opt-in (`AF_LIVE=1`); its read-only checks passed once against the fork |
 | E3 | Copilot CLI session runner, deny list, caps, result contract | Done |
 | E4 | Build and test checks bound to the exact head | Done |
 | E5 | Gate as a pure function | Done |
 | E6 | Loop, intake and admission; `cycle`, `run`; doctor checks Copilot CLI flags and the fork remote | Done |
-| E7 | Pilot on the fork | Not started |
+| E7 | Pilot on the fork | In progress: `observe` dry run done; live `propose` run not yet done |
+
+### Pilot evidence
+
+- The engine is on fork `main` (`aef64700e`), so the base-branch `engine.toml` and checks exist there.
+- `doctor` passed 11 of 11 checks on the dev box, with Copilot CLI 1.0.117.
+- Issues were enabled on the fork, the `factory-ready` and `factory-hold` labels were created, and issues #3–#5 were seeded.
+- An `observe` cycle (autonomy lowered in the working tree only) reported "would admit item #3", the oldest issue, within `max_jobs = 1`. It wrote nothing: no assignee, comment, branch, PR or job record.
+- Still to do: a live `propose` run (draft PR, checks, independent review, ready for review). After it, confirm the Copilot CLI usage-file format, `--autopilot` combined with `-p`, and GraphQL mark-ready.
 
 ## Known gaps
 
