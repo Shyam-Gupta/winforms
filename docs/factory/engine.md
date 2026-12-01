@@ -166,7 +166,7 @@ checks that the remote's fetch and push URLs normalize to `[forge] url`, and ref
 | E4 | Build and test checks bound to the exact head | Done |
 | E5 | Gate as a pure function | Done |
 | E6 | Loop, intake and admission; `cycle`, `run`; doctor checks Copilot CLI flags and the fork remote | Done |
-| E7 | Pilot on the fork | In progress: `observe` dry run done; live `propose` run not yet done |
+| E7 | Pilot on the fork | Done: `observe` dry run and a live `propose` run on five issues |
 
 ### Pilot evidence
 
@@ -174,7 +174,15 @@ checks that the remote's fetch and push URLs normalize to `[forge] url`, and ref
 - `doctor` passed 11 of 11 checks on the dev box, with Copilot CLI 1.0.117.
 - Issues were enabled on the fork, the `factory-ready` and `factory-hold` labels were created, and issues #3–#5 were seeded.
 - An `observe` cycle (autonomy lowered in the working tree only) reported "would admit item #3", the oldest issue, within `max_jobs = 1`. It wrote nothing: no assignee, comment, branch, PR or job record.
-- Still to do: a live `propose` run (draft PR, checks, independent review, ready for review). After it, confirm the Copilot CLI usage-file format, `--autopilot` combined with `-p`, and GraphQL mark-ready.
+- Live `propose` run: five randomly picked upstream `priority-2` issues were copied to the fork as #6–#10.
+  - #6, #7 and #9 went through claim, fix, draft PR, build, targeted tests, independent review (approve), gate `ready`, mark-ready and the gate summary comment. They are PRs #11, #12 and #13, waiting for a person to merge.
+  - #8 (replacing `WebClient` in VB `Network`) and #10 (VB ambiguity of `Control.Invoke` overloads) are held: the author reported that they need maintainer or API decisions.
+  - Author plus reviewer usage was 39–56 AI credits per PR.
+  - The Copilot CLI usage file, `--autopilot` with `-p`, and GraphQL mark-ready all worked as expected.
+- Bugs found and fixed during the run:
+  - The scrubbed environment dropped `OS`, so Arcade took its non-Windows path and `build.cmd` failed (`5b62e8869`).
+  - There was no way to re-run checks after an environment failure, so `recheck` was added, and job builds now share the NuGet cache (`aa6fdef39`).
+  - Desktop-dependent tests such as `ScreenTests` failed on every change, so targeted tests became baseline-aware (`e5fead769`).
 
 ## Known gaps
 
