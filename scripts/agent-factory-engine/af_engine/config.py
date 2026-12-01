@@ -25,7 +25,8 @@ CHECK_KEYS = ("id", "run", "timeout")
 CHECK_DEFAULT_TIMEOUT = 3600
 _CHECK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 TESTS_CHECK_ID = "tests"  # the targeted-tests check's id in results; no [[checks]] entry may use it
-TESTS_KEYS = ("require_for", "exempt")
+TESTS_KEYS = ("require_for", "exempt", "retry_failures", "baseline", "max_retry")
+TESTS_DEFAULT_MAX_RETRY = 50
 TEST_TARGET_KEYS = ("id", "paths", "project", "timeout")
 TEST_PROJECT_SUFFIXES = (".csproj", ".vbproj")
 _PROJECT_SEGMENT = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9 ._+()-]*$")
@@ -164,6 +165,9 @@ class TestsDef:
     targets: tuple[TestTargetDef, ...] = ()
     require_for: tuple[str, ...] = ()  # a changed file matching these (and not `exempt`) must map to a target
     exempt: tuple[str, ...] = ()
+    retry_failures: bool = True  # re-run failed tests once at the head; those that then pass are flaky
+    baseline: bool = True  # tests still failing that also fail at the base commit are pre-existing
+    max_retry: int = TESTS_DEFAULT_MAX_RETRY  # more failed tests than this: no retry or baseline, the check fails
 
 
 @dataclass(frozen=True)
@@ -372,6 +376,7 @@ def parse_tests(tests_raw: Any, targets_raw: Any, source: str = "engine.toml") -
         return None
     require_for: tuple[str, ...] = ()
     exempt: tuple[str, ...] = ()
+    retry_failures, baseline, max_retry = True, True, TESTS_DEFAULT_MAX_RETRY
     if tests_raw is not _MISSING:
         if not isinstance(tests_raw, dict):
             raise ConfigError(f"{source}: tests must be a table")
@@ -381,6 +386,10 @@ def parse_tests(tests_raw: Any, targets_raw: Any, source: str = "engine.toml") -
                               f"(allowed: {', '.join(TESTS_KEYS)})")
         require_for = _globs(tests_raw.get("require_for", _MISSING), f"{source}: tests.require_for", False)
         exempt = _globs(tests_raw.get("exempt", _MISSING), f"{source}: tests.exempt", False)
+        t = _Table(tests_raw, source, "tests")
+        retry_failures = t.bool("retry_failures", True)
+        baseline = t.bool("baseline", True)
+        max_retry = t.int("max_retry", TESTS_DEFAULT_MAX_RETRY, minimum=0)
     targets: list[TestTargetDef] = []
     if targets_raw is not _MISSING:
         where = f"{source}: test_targets"
@@ -408,7 +417,15 @@ def parse_tests(tests_raw: Any, targets_raw: Any, source: str = "engine.toml") -
             if project.lower() in {t.project.lower() for t in targets}:
                 raise ConfigError(f"{where}[{i}].project {project!r} is already mapped by another target")
             targets.append(TestTargetDef(tid, paths, project, timeout))
-    return TestsDef(tuple(targets), require_for, exempt)
+    return TestsDef(tuple(targets), require_for, exempt, retry_failures, baseline, max_retry)
+
+
+def stricter_tests_policy(a: TestsDef | None, b: TestsDef | None) -> tuple[bool, bool, int]:
+    """(retry_failures, baseline, max_retry) where the stricter copy wins: retrying and baselining only excuse
+    failures, so each is on only when both copies allow it, and the smaller `max_retry` wins. A missing copy counts
+    as the defaults."""
+    a, b = a or TestsDef(), b or TestsDef()
+    return a.retry_failures and b.retry_failures, a.baseline and b.baseline, min(a.max_retry, b.max_retry)
 
 
 def check_tests_id(checks: tuple[CheckDef, ...], tests: TestsDef | None, source: str) -> None:

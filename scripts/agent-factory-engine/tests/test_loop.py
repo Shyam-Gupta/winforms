@@ -333,14 +333,24 @@ class LoopTests(unittest.TestCase):
         j = self.run_until("waiting", ref)
         self.assertEqual(j.repair_round, 1)
         self.assertEqual(len(self.test_runs), 2)
-        self.assertEqual(self.test_runs[0][1:], ["test", "--project", os.path.join("tests", "Fix.Tests.csproj"),
-                                                 "--no-build"])
+        self.assertEqual(self.test_runs[0][1:5], ["test", "--project", os.path.join("tests", "Fix.Tests.csproj"),
+                                                  "--no-build"])
         repair_prompt = " ".join(self.runner.calls[1]["argv"])
         self.assertIn("Check tests failed", repair_prompt)
         self.assertIn("Fix.Tests.csproj (exit code 1)", repair_prompt)
         self.assertIn("Assert.Equal() Failure: expected 1", repair_prompt)
         comment = self.forge.comments(str(j.change))[0].body
         self.assertIn("tests passed (passed: Fix.Tests.csproj)", comment)
+
+    def test_tests_triage_policy_stricter_wins(self):
+        targets = '[[test_targets]]\nid = "fix"\npaths = ["src/**"]\nproject = "tests/Fix.Tests.csproj"\n'
+        self.commit_base_toml(toml() + '[tests]\nretry_failures = false\nmax_retry = 20\n' + targets)
+        self.write_toml(toml() + '[tests]\nbaseline = false\nmax_retry = 5\n' + targets)
+        p = loop.load_policy(self.root, cfg.load(self.root), self.deps.git, str(self.bare))
+        self.assertEqual((p.tests.retry_failures, p.tests.baseline, p.tests.max_retry), (False, False, 5))
+        self.write_toml(toml() + '[tests]\nmax_retry = 80\n' + targets)
+        p = loop.load_policy(self.root, cfg.load(self.root), self.deps.git, str(self.bare))
+        self.assertEqual((p.tests.retry_failures, p.tests.baseline, p.tests.max_retry), (False, True, 20))
 
     def test_needs_human_review_holds(self):
         ref = self.forge.add_item("x", labels=("factory-ready",))

@@ -200,6 +200,9 @@ def load_policy(root: Path, local: cfg.EngineConfig, git: GitRunner, expected_ur
     limits = replace(local.limits, max_jobs=min(local.limits.max_jobs, base.limits.max_jobs),
                      repair_rounds=min(local.limits.repair_rounds, base.limits.repair_rounds))
     effective = replace(local, guardrails=guard, limits=limits)
+    if tests is not None:
+        retry, baseline, max_retry = cfg.stricter_tests_policy(local.tests, tests)
+        tests = replace(tests, retry_failures=retry, baseline=baseline, max_retry=max_retry)
     return Policy(base_sha, level, strategy, local.paused or base.paused, local.halt or base.halt, "base",
                   effective, specs, tests)
 
@@ -535,9 +538,12 @@ class _Cycle:
                 return
             results.append(chk.run_tests(path, job.head, self.policy.tests, files, results,
                                          runner=self.deps.check_runner, clock=self.deps.monotonic,
-                                         state_dir=self.store.dir, sleep=self.deps.sleep, env_source=env))
+                                         state_dir=self.store.dir, sleep=self.deps.sleep, env_source=env,
+                                         base=job.extra["base"], repo_root=self.root,
+                                         build=next((s for s in self.policy.specs if s.id == "build"), None),
+                                         git=self.deps.git))
         job.extra["checks"] = [{"id": r.id, "ok": r.ok, "head": r.head, "reason": r.reason, "details": r.details,
-                                "blocked": r.blocked} for r in results]
+                                "repair_details": r.repair_details, "blocked": r.blocked} for r in results]
         self.advance(job, "gate")
         failed = [r.id for r in results if not r.ok]
         self.say(job, f"checks at {job.head[:12]}: {'failed ' + ', '.join(failed) if failed else 'passed'} -> gate")
@@ -651,8 +657,9 @@ class _Cycle:
                 continue
             verb = "not run" if c.get("blocked") else "failed"
             lines.append(f"Check {c['id']} {verb} at {c['head']}: {c.get('reason', '')}")
-            if c.get("details"):
-                lines.append(c["details"])
+            # For targeted tests, only the failures the change introduced (not flaky or pre-existing ones).
+            if c.get("repair_details") or c.get("details"):
+                lines.append(c.get("repair_details") or c["details"])
         rv = job.extra.get("review")
         if rv and rv.get("verdict") == "request-changes":
             for f in rv.get("findings", []):
@@ -674,6 +681,8 @@ class _Cycle:
         checks = ", ".join(f"{c['id']} {'passed' if c['ok'] else 'FAILED'}"
                            + (f" ({c['reason']})" if c.get("reason") and c["id"] == chk.TESTS_ID else "")
                            for c in job.extra.get("checks", []))
+        tests = next((c for c in job.extra.get("checks", []) if c["id"] == chk.TESTS_ID and c.get("details")), None)
+        triage = ("\n\nTargeted tests:\n\n```text\n" + tests["details"].replace("`", "'") + "\n```") if tests else ""
         rv = job.extra.get("review", {})
         sessions = job.extra.get("sessions", [])
         credits = sum(s["credits"] for s in sessions if s.get("credits") is not None)
@@ -683,7 +692,7 @@ class _Cycle:
             f"- Local checks: {checks or 'none'}\n"
             f"- Review: {rv.get('verdict', '?')} by `{rv.get('model', '?')}`\n"
             f"- Repair rounds: {job.repair_round} of {self.config.limits.repair_rounds}\n"
-            f"- Sessions: {len(sessions)}, about {credits:g} credits\n\n"
+            f"- Sessions: {len(sessions)}, about {credits:g} credits{triage}\n\n"
             f"Autonomy is `{self.policy.level}`: a person decides whether this merges. Work item: #{job.item}\n\n"
             f"{op_marker(op_id)}"
         )

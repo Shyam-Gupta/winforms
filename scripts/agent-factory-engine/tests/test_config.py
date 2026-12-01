@@ -147,6 +147,13 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual([(t.id, t.project, t.timeout) for t in c.tests.targets],
                          [("wf", "src/t/A.Tests.csproj", 3600), ("vb", "src/v/B.vbproj", 60)])
         self.assertEqual(parse(test_targets=[target]).tests.require_for, ())
+        t = parse(test_targets=[target]).tests
+        self.assertEqual((t.retry_failures, t.baseline, t.max_retry), (True, True, cfg.TESTS_DEFAULT_MAX_RETRY))
+        t = parse(tests={"retry_failures": False, "baseline": False, "max_retry": 0}, test_targets=[target]).tests
+        self.assertEqual((t.retry_failures, t.baseline, t.max_retry), (False, False, 0))
+        self.assertEqual(cfg.stricter_tests_policy(None, t), (False, False, 0))
+        loose = parse(tests={"max_retry": 90}, test_targets=[target]).tests
+        self.assertEqual(cfg.stricter_tests_policy(loose, None), (True, True, cfg.TESTS_DEFAULT_MAX_RETRY))
 
     def test_tests_schema_errors(self):
         target = {"id": "wf", "paths": ["src/a/**"], "project": "src/t/A.Tests.csproj"}
@@ -161,7 +168,8 @@ class ConfigTests(unittest.TestCase):
         for t in bad_targets:
             with self.assertRaises(cfg.ConfigError, msg=repr(t)):
                 parse(test_targets=[t])
-        for raw in ({"require_for": ["src/**"], "max": 1}, {"require_for": "src/**"}, {"exempt": ["../x"]}):
+        for raw in ({"require_for": ["src/**"], "max": 1}, {"require_for": "src/**"}, {"exempt": ["../x"]},
+                    {"retry_failures": "yes"}, {"baseline": 1}, {"max_retry": -1}, {"max_retry": True}):
             with self.assertRaises(cfg.ConfigError, msg=repr(raw)):
                 parse(tests=raw, test_targets=[target])
         with self.assertRaisesRegex(cfg.ConfigError, "duplicate"):

@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from af_engine import checks, session
@@ -245,9 +246,11 @@ class RunTestsTests(unittest.TestCase):
         self.assertEqual(r.reason, "passed: WF.Tests.csproj, D.Tests.vbproj")
         dotnet = str(self.work / ".dotnet" / "dotnet.exe")
         argv, kw = self.calls[0]
+        trx = self.state / "checks" / SHA / "tests-wf-trx"
         self.assertEqual(argv, [dotnet, "test", "--project",
                                 os.path.join("src", "test", "unit", "System.Windows.Forms", "WF.Tests.csproj"),
-                                "--no-build"])
+                                "--no-build", "--", "--results-directory", str(trx), "--report-trx",
+                                "--report-trx-filename", "wf-0.trx"])
         self.assertEqual(kw["cwd"], str(self.work))
         env = kw["env"]
         self.assertEqual(env["DOTNET_ROOT"], str(self.work / ".dotnet"))
@@ -271,7 +274,8 @@ class RunTestsTests(unittest.TestCase):
     def test_partial_failure_names_passing_projects(self):
         self.codes = {"src/System.Drawing.Common/tests/D.Tests.vbproj": 2}
         r = self.run_tests([self.WF, "src/System.Drawing.Common/x.cs"])
-        self.assertEqual(r.reason, "failed: D.Tests.vbproj (exit code 2); passed: WF.Tests.csproj")
+        self.assertEqual(r.reason, "failed: D.Tests.vbproj (exit code 2: no failed tests identified); "
+                                   "passed: WF.Tests.csproj")
 
     def test_blocked_when_build_did_not_pass(self):
         r = self.run_tests([self.WF], prior=ok_build(ok=False))
@@ -343,6 +347,268 @@ class RunTestsTests(unittest.TestCase):
         self.assertIn(f"{'a' * 40}...{SHA}", seen[0])
         with self.assertRaises(ChecksError):
             checks.changed_files(self.work, "main", SHA, fake_git)
+
+
+TRX_SAMPLE = """<?xml version="1.0" encoding="utf-8"?>
+<TestRun id="2600daf2-17e0-4f40-9f74-e1006739f792" name="t" xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <Results>
+    <UnitTestResult executionId="3f99" testId="81d9" testName="System.Windows.Forms.Tests.StatusStripTests.StatusStrip_RendersBorderCorrectly" duration="00:00:00.0230000" outcome="Failed" testListId="8c84">
+      <Output>
+        <ErrorInfo>
+          <Message>Polyline16Validator did not receive expected records
+
+[ENHMETAHEADER] Bounds: {X=0,Y=0,Width=283,Height=21}</Message>
+          <StackTrace>   at System.Windows.Forms.Tests.StatusStripTests.StatusStrip_RendersBorderCorrectly()</StackTrace>
+        </ErrorInfo>
+      </Output>
+    </UnitTestResult>
+    <UnitTestResult executionId="a7e5" testId="bbc4" testName="System.Windows.Forms.Tests.ListViewItem_IKeyboardToolTipTests.ListViewItemKeyboardToolTip_InvokeIsHoveredWithMouse_ReturnsExpected(isHovered: True)" outcome="Failed" testListId="8c84">
+      <Output><ErrorInfo><Message>Assert.True() Failure</Message></ErrorInfo></Output>
+    </UnitTestResult>
+    <UnitTestResult executionId="b1" testId="c1" testName="System.Windows.Forms.Tests.ScreenTests.Screen_FromHandle_ZeroHandle_ReturnsExpected" outcome="Passed" testListId="8c84" />
+    <UnitTestResult executionId="b2" testId="c2" testName="System.Windows.Forms.Tests.ScreenDcCacheTests.StressTest" outcome="NotExecuted" testListId="8c84" />
+  </Results>
+</TestRun>
+"""
+
+LOG_SAMPLE = """# targeted tests winforms at abc: [...]
+failed System.Windows.Forms.Tests.StatusStripTests.StatusStrip_RendersBorderCorrectly (23ms)
+  from Q:\\w\\artifacts\\bin\\System.Windows.Forms.Tests.dll (net12.0|x64)
+  Polyline16Validator did not receive expected records
+  
+    at System.Windows.Forms.Metafiles.EmfValidator.Validate()
+failed System.Windows.Forms.Tests.ListViewItem_IKeyboardToolTipTests.Hovered(isHovered: True) (6m 29s 363ms)
+  from Q:\\w\\artifacts\\bin\\System.Windows.Forms.Tests.dll (net12.0|x64)
+  Assert.True() Failure
+failed System.Windows.Forms.Tests.StatusStripTests.StatusStrip_RendersBorderCorrectly (23ms)
+skipped System.Windows.Forms.Tests.ScreenDcCacheTests.StressTest
+  Run manually.
+Q:\\w\\artifacts\\bin\\System.Windows.Forms.Tests.dll (net12.0|x64) failed with 3 error(s) [+89590/x3/?903] (6m 29s 363ms)
+Exit code: 2
+
+Test run summary: Failed!
+  total: 90510
+  failed: 3
+  succeeded: 89590
+  skipped: 903
+  duration: 6m 30s 456ms
+Test run completed with non-success exit code: 2. At least one test failed.
+"""
+
+
+class ParseTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(rmtree, self.tmp)
+
+    def test_trx(self):
+        self.assertIsNone(checks.parse_trx(self.tmp))
+        (self.tmp / "a.trx").write_text(TRX_SAMPLE, encoding="utf-8")
+        run = checks.parse_trx(self.tmp)
+        self.assertEqual(run.source, "trx")
+        self.assertEqual(run.failed, {
+            "System.Windows.Forms.Tests.StatusStripTests.StatusStrip_RendersBorderCorrectly":
+                "Polyline16Validator did not receive expected records",
+            "System.Windows.Forms.Tests.ListViewItem_IKeyboardToolTipTests."
+            "ListViewItemKeyboardToolTip_InvokeIsHoveredWithMouse_ReturnsExpected(isHovered: True)":
+                "Assert.True() Failure"})
+        self.assertEqual(run.passed, {"System.Windows.Forms.Tests.ScreenTests.Screen_FromHandle_ZeroHandle_ReturnsExpected"})
+        self.assertEqual(run.occurrences, 2)
+        (self.tmp / "b.trx").write_text("<TestRun", encoding="utf-8")
+        self.assertIsNone(checks.parse_trx(self.tmp))
+
+    def test_log_fallback(self):
+        log = self.tmp / "t.log"
+        log.write_text(LOG_SAMPLE, encoding="utf-8")
+        run = checks.parse_log(log)
+        self.assertEqual(run.failed, {
+            "System.Windows.Forms.Tests.StatusStripTests.StatusStrip_RendersBorderCorrectly":
+                "Polyline16Validator did not receive expected records",
+            "System.Windows.Forms.Tests.ListViewItem_IKeyboardToolTipTests.Hovered(isHovered: True)":
+                "Assert.True() Failure"})
+        self.assertEqual((run.occurrences, run.summary, run.source), (3, 3, "log"))
+
+    def test_filter_method(self):
+        self.assertEqual(checks.filter_method("N.C.M(isHovered: True, s: \"a(b\")"), "N.C.M")
+        self.assertEqual(checks.filter_method("N.C.M<Int32>(x: 1)"), "N.C.M")
+        self.assertEqual(checks.filter_method("N.C.M"), "N.C.M")
+
+
+BASE = "b" * 40
+MERGE_BASE = "a" * 40
+BUILD = CheckSpec("build", ("cmd", "/c", "build.cmd"), 600)
+
+
+class TriageTests(unittest.TestCase):
+    """Retry and baseline triage, with a scripted fake `dotnet test` and git."""
+
+    WF = "src/System.Windows.Forms/A.cs"
+    PROJECT = "src/test/unit/System.Windows.Forms/WF.Tests.csproj"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(rmtree, self.tmp)
+        self.work = self.tmp / "work"
+        self.state = self.tmp / ".factory"
+        self.spec = checks.trusted_tests(Path("."), SHA, loader=lambda r, s: TESTS_TOML)
+        (self.work / self.PROJECT).parent.mkdir(parents=True)
+        (self.work / self.PROJECT).write_text("<Project />", encoding="utf-8")
+        (self.work / ".dotnet").mkdir()
+        (self.work / ".dotnet" / "dotnet.exe").write_bytes(b"")
+        self.head_fail = {"N.T.A", "N.T.B(x: 1)", "N.T.C"}
+        self.retry_fail = {"N.T.B(x: 1)", "N.T.C"}  # still failing on retry: N.T.A is flaky
+        self.base_fail = {"N.T.B(x: 1)"}  # N.T.C is new
+        self.trx = True
+        self.build_code = 0
+        self.head_code = None  # overrides the head run's exit code
+        self.calls = []
+        self.worktrees = {}
+
+    def git(self, args, cwd):
+        self.calls.append(("git", list(args)))
+        if args[0] == "merge-base":
+            return MERGE_BASE + "\n"
+        if args[:2] == ["worktree", "list"]:
+            return "".join(f"worktree {p}\nHEAD {sha}\ndetached\n\n" for p, sha in self.worktrees.items())
+        if args[:2] == ["worktree", "add"]:
+            path, sha = Path(args[3]), args[4]
+            (path / self.PROJECT).parent.mkdir(parents=True)
+            (path / self.PROJECT).write_text("<Project />", encoding="utf-8")
+            self.worktrees[str(path)] = sha
+            return ""
+        if args == ["rev-parse", "HEAD"]:
+            return self.worktrees.get(str(cwd), SHA) + "\n"
+        return ""
+
+    def runner(self, argv, **kw):
+        cwd = Path(kw["cwd"])
+        at_base = cwd != self.work
+        if argv[0] == "cmd":
+            self.calls.append(("build", str(cwd)))
+            (cwd / ".dotnet").mkdir(exist_ok=True)
+            (cwd / ".dotnet" / "dotnet.exe").write_bytes(b"")
+            return session._FakeProc(self.build_code, False)
+        methods = [argv[i + 1] for i, a in enumerate(argv) if a == "--filter-method"]
+        phase = "base" if at_base else ("retry" if methods else "head")
+        self.calls.append((phase, methods))
+        if phase == "head":
+            names, failing = sorted(self.head_fail), self.head_fail
+        else:
+            names = sorted(n for n in self.head_fail | {"N.T.B(x: 2)"} if checks.filter_method(n) in methods)
+            failing = self.base_fail if at_base else self.retry_fail
+        failed = [n for n in names if n in failing]
+        out = kw["stdout"]
+        for n in failed:
+            out.write(f"failed {n} (3ms)\n  from X.dll (net12.0|x64)\n  boom {n}\n".encode())
+        out.write(f"\nTest run summary: {'Failed!' if failed else 'Passed!'}\n  total: {len(names)}\n"
+                  f"  failed: {len(failed)}\n".encode())
+        if self.trx:
+            d = Path(argv[argv.index("--results-directory") + 1])
+            rows = "".join(f'<UnitTestResult testName="{n}" outcome="{"Failed" if n in failed else "Passed"}">'
+                           f"<Output><ErrorInfo><Message>boom {n}</Message></ErrorInfo></Output></UnitTestResult>"
+                           for n in names)
+            (d / argv[argv.index("--report-trx-filename") + 1]).write_text(
+                f'<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010"><Results>{rows}'
+                f"</Results></TestRun>", encoding="utf-8")
+        code = 2 if failed else 0
+        if phase == "head" and self.head_code is not None:
+            code = self.head_code
+        return session._FakeProc(code, False)
+
+    def run_tests(self, head=SHA, spec=None, build=BUILD):
+        ticks = iter(range(0, 10**6, 100))
+        return checks.run_tests(self.work, head, spec or self.spec, [self.WF], ok_build(head), self.runner,
+                                lambda: next(ticks), state_dir=self.state, sleep=lambda s: None,
+                                head_reader=lambda p: head, env_source={"Path": r"C:\Windows", "GH_TOKEN": "x"},
+                                base=BASE, repo_root=self.tmp, build=build, git=self.git)
+
+    def phases(self):
+        return [c[0] for c in self.calls if c[0] != "git"]
+
+    def test_all_flaky_passes_without_baseline(self):
+        self.retry_fail = set()
+        r = self.run_tests()
+        self.assertTrue(r.ok, r.reason)
+        self.assertEqual(r.reason, "passed: WF.Tests.csproj (3 flaky)")
+        self.assertEqual(self.phases(), ["head", "retry"])
+        self.assertEqual(self.calls[1][1], ["N.T.A", "N.T.B", "N.T.C"])
+        self.assertIn("flaky, passed on retry (3):\n    N.T.A\n", r.details)
+        self.assertEqual(r.repair_details, "")
+
+    def test_pre_existing_failures_pass_and_baseline_is_cached(self):
+        self.base_fail = {"N.T.B(x: 1)", "N.T.C"}
+        r = self.run_tests()
+        self.assertTrue(r.ok, r.reason)
+        self.assertEqual(r.reason, f"passed: WF.Tests.csproj (1 flaky, 2 pre-existing at base {MERGE_BASE[:12]})")
+        self.assertEqual(self.phases(), ["head", "retry", "build", "base"])
+        self.assertEqual([c for c in self.calls if c[0] == "base"], [("base", ["N.T.B", "N.T.C"])])
+        self.assertIn(["merge-base", BASE, SHA], [c[1] for c in self.calls if c[0] == "git"])
+        add = next(c[1] for c in self.calls if c[0] == "git" and c[1][:2] == ["worktree", "add"])
+        self.assertEqual(add, ["worktree", "add", "--detach", str(self.state / "baseline" / MERGE_BASE), MERGE_BASE])
+        self.assertIn(f"pre-existing, also failing at base {MERGE_BASE[:12]} (2):", r.details)
+        self.assertTrue((self.state / "checks" / SHA / "tests-wf-baseline.log").is_file())
+        # Another head on the same base reuses the baseline worktree, build and run.
+        other = "d" * 40
+        self.calls.clear()
+        r2 = self.run_tests(head=other)
+        self.assertTrue(r2.ok, r2.reason)
+        self.assertEqual(self.phases(), ["head", "retry"])
+
+    def test_new_failure_fails_with_only_new_name(self):
+        r = self.run_tests()
+        self.assertFalse(r.ok)
+        self.assertEqual(r.reason, f"failed: WF.Tests.csproj (1 new failure; 1 flaky, 1 pre-existing at base "
+                                   f"{MERGE_BASE[:12]})")
+        self.assertIn("new failures (1):\n    N.T.C", r.details)
+        self.assertEqual(r.repair_details, "[WF.Tests.csproj] failed N.T.C: boom N.T.C")
+        # Cached with the head: no rerun.
+        n = len(self.calls)
+        self.assertEqual(self.run_tests().reason, r.reason)
+        self.assertEqual(len(self.calls), n)
+
+    def test_log_fallback_triage(self):
+        self.trx = False
+        self.retry_fail = set()
+        self.assertTrue(self.run_tests().ok)
+        self.calls.clear()
+        self.retry_fail = {"N.T.C"}
+        self.base_fail = set()
+        r = self.run_tests(head="d" * 40)
+        self.assertFalse(r.ok)  # without a TRX a retry with any failure counts nothing as flaky
+        self.assertEqual(r.reason, "failed: WF.Tests.csproj (3 new failures)")
+
+    def test_unidentified_failures_fail(self):
+        self.head_code = 1
+        r = self.run_tests()
+        self.assertEqual(r.reason, "failed: WF.Tests.csproj (exit code 1)")
+        self.assertEqual(self.phases(), ["head"])
+        self.head_code, self.trx, self.head_fail = 2, False, set()
+        r = self.run_tests(head="d" * 40)
+        self.assertEqual(r.reason, "failed: WF.Tests.csproj (exit code 2: no failed tests identified)")
+        self.assertIn("exit code 2", r.repair_details)
+
+    def test_baseline_build_failure_fails(self):
+        self.build_code = 1
+        r = self.run_tests()
+        self.assertFalse(r.ok)
+        self.assertIn("2 failed tests, baseline indeterminate: build at base", r.reason)
+        self.assertEqual(self.phases(), ["head", "retry", "build"])
+        self.assertIn("N.T.B(x: 1)", r.repair_details)
+        r = self.run_tests(head="d" * 40, build=None)
+        self.assertIn("baseline indeterminate: no trusted build check", r.reason)
+
+    def test_too_many_failures_are_not_triaged(self):
+        r = self.run_tests(spec=replace(self.spec, max_retry=2))
+        self.assertFalse(r.ok)
+        self.assertEqual(r.reason, "failed: WF.Tests.csproj (3 failed tests, 3 failed tests exceed max_retry 2, "
+                                   "not triaged)")
+        self.assertEqual(self.phases(), ["head"])
+
+    def test_policy_disables_triage(self):
+        r = self.run_tests(spec=replace(self.spec, retry_failures=False, baseline=False))
+        self.assertFalse(r.ok)
+        self.assertIn("3 failed tests, baseline disabled", r.reason)
+        self.assertEqual(self.phases(), ["head"])
 
 
 if __name__ == "__main__":

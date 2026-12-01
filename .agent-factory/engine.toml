@@ -52,9 +52,16 @@ timeout = 3600
 # whole as `.dotnet\dotnet.exe test --project <project> --no-build` from the worktree. A changed file matching
 # require_for that no target covers (and that is not exempt) fails the check. Integration and UI-automation test
 # projects are deliberately not mapped: they open windows.
+# Failed tests are triaged: re-run once at the head (retry_failures; passing now = flaky), then the ones still
+# failing run at the merge base in a cached worktree under .factory\baseline (baseline; failing there too =
+# pre-existing). Only new failures fail the check. More than max_retry failed tests in a project: no triage.
+# Turning either off, or a lower max_retry, is stricter; the stricter of this file and the base branch's wins.
 [tests]
 require_for = ["src/**/*.cs", "src/**/*.vb"]
 exempt = ["src/test/integration/**", "src/test/unit/.NET Framework/**", "src/test/unit/accessibility/**"]
+retry_failures = true
+baseline = true
+max_retry = 50
 
 [[test_targets]]
 id = "winforms"
